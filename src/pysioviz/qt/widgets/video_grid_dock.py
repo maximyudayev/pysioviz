@@ -1,9 +1,11 @@
 """
 Video Grid Dock Widget displaying a 2x2 synchronized grid of external camera feeds.
 Enforces exact aspect ratio matching video frames with zero margin gaps.
+Double-click a camera to enlarge it; the others shrink into a strip beside or below it.
+Reset View (or double-clicking the enlarged camera) restores the 2x2 grid.
 """
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 import numpy as np
 
 from PyQt6 import QtCore, QtGui, QtWidgets
@@ -90,6 +92,8 @@ class AspectRatioContainer(QtWidgets.QWidget):
 class CameraViewportWidget(QtWidgets.QFrame):
     """Camera viewport card with border directly hugging the video frame and translucent badge overlays."""
 
+    double_clicked = QtCore.pyqtSignal(str)
+
     def __init__(self, camera_id: str, label: str, parent: Optional[QtWidgets.QWidget] = None):
         super().__init__(parent)
         self.camera_id = camera_id
@@ -148,6 +152,13 @@ class CameraViewportWidget(QtWidgets.QFrame):
             font-family: Consolas, monospace;
         """)
 
+    def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent):
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self.double_clicked.emit(self.camera_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def resizeEvent(self, event: QtGui.QResizeEvent):
         super().resizeEvent(event)
         self.header_badge.adjustSize()
@@ -165,6 +176,115 @@ class CameraViewportWidget(QtWidgets.QFrame):
         self.footer_label.setText(f'{time_str} | #{frame_id} | ToA: {toa_s:.4f}s')
         self.footer_label.adjustSize()
         self.footer_label.move(6, max(6, self.height() - self.footer_label.height() - 6))
+
+
+class CameraGridWidget(QtWidgets.QWidget):
+    """Places camera containers either in their 2x2 grid cells, or with one focused camera
+    as large as fits and the remaining cameras as thumbnails beside or below it."""
+
+    MARGIN = 4
+    SPACING = 4
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self._cells: Dict[str, Tuple[int, int]] = {}
+        self._containers: Dict[str, AspectRatioContainer] = {}
+        self.focused_id: Optional[str] = None
+
+    def add_container(self, cam_id: str, container: AspectRatioContainer, row: int, col: int):
+        container.setParent(self)
+        container.show()
+        self._containers[cam_id] = container
+        self._cells[cam_id] = (row, col)
+        self.relayout()
+
+    def set_focus_camera(self, cam_id: Optional[str]):
+        self.focused_id = cam_id if cam_id in self._containers else None
+        self.relayout()
+
+    def resizeEvent(self, event: QtGui.QResizeEvent):
+        super().resizeEvent(event)
+        self.relayout()
+
+    def _aspect(self) -> float:
+        if self.focused_id is not None:
+            return self._containers[self.focused_id].aspect_ratio
+        return 16.0 / 9.0
+
+    def relayout(self):
+        m = self.MARGIN
+        area = self.rect().adjusted(m, m, -m, -m)
+        if area.width() <= 0 or area.height() <= 0 or not self._containers:
+            return
+        if self.focused_id is None:
+            self._layout_grid(area)
+        else:
+            self._layout_focused(area)
+
+    def _layout_grid(self, area: QtCore.QRect):
+        sp = self.SPACING
+        rows = max(r for r, _ in self._cells.values()) + 1
+        cols = max(c for _, c in self._cells.values()) + 1
+        cw = (area.width() - (cols - 1) * sp) / cols
+        ch = (area.height() - (rows - 1) * sp) / rows
+        for cam_id, (r, c) in self._cells.items():
+            x = area.x() + c * (cw + sp)
+            y = area.y() + r * (ch + sp)
+            self._containers[cam_id].setGeometry(int(x), int(y), max(1, int(cw)), max(1, int(ch)))
+
+    def _layout_focused(self, area: QtCore.QRect):
+        sp = self.SPACING
+        ar = self._aspect()
+        others = [cid for cid in sorted(self._cells, key=lambda k: self._cells[k]) if cid != self.focused_id]
+        n = len(others)
+        W, H = area.width(), area.height()
+        main = self._containers[self.focused_id]
+        if n == 0:
+            main.setGeometry(area)
+            return
+
+        def fitted_area(w: float, h: float) -> float:
+            w, h = max(0.0, w), max(0.0, h)
+            return min(w, h * ar) * min(h, w / ar)
+
+        # Option A: thumbnails stacked in a column on the right, together filling the height
+        th_a = (H - (n - 1) * sp) / n
+        main_w_a = W - th_a * ar - sp
+        # Option B: thumbnails in a row along the bottom, together filling the width
+        tw_b = (W - (n - 1) * sp) / n
+        main_h_b = H - tw_b / ar - sp
+
+        if fitted_area(main_w_a, H) >= fitted_area(W, main_h_b):
+            # Shrink the main slot to the fitted video width so the thumbnails get all leftover width
+            main_w = max(1, int(min(main_w_a, H * ar)))
+            main.setGeometry(area.x(), area.y(), main_w, H)
+            rest = QtCore.QRect(area.x() + main_w + sp, area.y(), max(1, W - main_w - sp), H)
+        else:
+            main_h = max(1, int(min(main_h_b, W / ar)))
+            main.setGeometry(area.x(), area.y(), W, main_h)
+            rest = QtCore.QRect(area.x(), area.y() + main_h + sp, W, max(1, H - main_h - sp))
+        self._layout_thumbnails(others, rest, ar)
+
+    def _layout_thumbnails(self, ids: list, region: QtCore.QRect, ar: float):
+        """Tile cameras in the rows x cols grid that gives the largest thumbnails within region."""
+        sp = self.SPACING
+        n = len(ids)
+        best = (0.0, 1, n)
+        for rows in range(1, n + 1):
+            cols = -(-n // rows)
+            cw = (region.width() - (cols - 1) * sp) / cols
+            ch = (region.height() - (rows - 1) * sp) / rows
+            size = min(cw, ch * ar) * min(ch, cw / ar) if cw > 0 and ch > 0 else 0.0
+            if size > best[0]:
+                best = (size, rows, cols)
+        _, rows, cols = best
+        cw = (region.width() - (cols - 1) * sp) / cols
+        ch = (region.height() - (rows - 1) * sp) / rows
+        for i, cid in enumerate(ids):
+            r, c = divmod(i, cols)
+            x = region.x() + c * (cw + sp)
+            y = region.y() + r * (ch + sp)
+            self._containers[cid].setGeometry(int(x), int(y), max(1, int(cw)), max(1, int(ch)))
 
 
 class VideoGridDock(QtWidgets.QDockWidget):
@@ -191,9 +311,39 @@ class VideoGridDock(QtWidgets.QDockWidget):
 
         container = QtWidgets.QWidget()
         container.setStyleSheet('background-color: #0f1016;')
-        self.grid_layout = QtWidgets.QGridLayout(container)
-        self.grid_layout.setContentsMargins(4, 4, 4, 4)
-        self.grid_layout.setSpacing(4)
+        layout = QtWidgets.QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        # Header: hint + reset button
+        header = QtWidgets.QHBoxLayout()
+        header.setContentsMargins(8, 4, 6, 0)
+        self.hint_label = QtWidgets.QLabel('Double-click a camera to enlarge it')
+        self.hint_label.setStyleSheet('color: #64748b; font-size: 10px;')
+        header.addWidget(self.hint_label)
+        header.addStretch()
+        self.btn_reset_view = QtWidgets.QPushButton('↺ Reset View')
+        self.btn_reset_view.setToolTip('Restore the 2x2 camera grid')
+        self.btn_reset_view.setEnabled(False)
+        self.btn_reset_view.setStyleSheet("""
+            QPushButton {
+                background-color: #272738;
+                color: #cbd5e1;
+                border: 1px solid #3b3f54;
+                border-radius: 3px;
+                padding: 1px 6px;
+                font-size: 10px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background-color: #35394d; color: #38bdf8; }
+            QPushButton:disabled { color: #475569; border-color: #2d3142; }
+        """)
+        self.btn_reset_view.clicked.connect(self.reset_view)
+        header.addWidget(self.btn_reset_view)
+        layout.addLayout(header)
+
+        self.grid_widget = CameraGridWidget(container)
+        layout.addWidget(self.grid_widget, stretch=1)
 
         self.setWidget(container)
 
@@ -219,13 +369,16 @@ class VideoGridDock(QtWidgets.QDockWidget):
         viewport = CameraViewportWidget(camera_id, label, self)
         self._viewports[camera_id] = viewport
 
+        viewport.double_clicked.connect(self._on_camera_double_clicked)
+
         aspect_container = AspectRatioContainer(viewport, aspect_ratio=16.0 / 9.0, parent=self)
         self._containers[camera_id] = aspect_container
-        self.grid_layout.addWidget(aspect_container, row, col)
+        self.grid_widget.add_container(camera_id, aspect_container, row, col)
 
         worker = VideoSeekerWorker(unique_id=camera_id, video_path=video_path, toas=toas, fps=fps, parent=self)
         if worker.aspect_ratio > 0.1:
             aspect_container.set_aspect_ratio(worker.aspect_ratio)
+            self.grid_widget.relayout()
 
         worker.frame_ready.connect(self._on_frame_ready)
         worker.start()
@@ -234,6 +387,21 @@ class VideoGridDock(QtWidgets.QDockWidget):
         # Request initial frame
         initial_frame = worker.get_frame_for_toa(self.playback_engine.current_toa_s)
         worker.request_frame(initial_frame, self.playback_engine.current_toa_s)
+
+    def _on_camera_double_clicked(self, cam_id: str):
+        """Enlarge the double-clicked camera; double-clicking the enlarged one restores the grid."""
+        if self.grid_widget.focused_id == cam_id:
+            self.reset_view()
+            return
+        self.grid_widget.set_focus_camera(cam_id)
+        self.btn_reset_view.setEnabled(True)
+        self.hint_label.setText(f'{self._viewports[cam_id].label_name} enlarged · double-click another camera to switch')
+
+    def reset_view(self):
+        """Restore the original 2x2 camera grid."""
+        self.grid_widget.set_focus_camera(None)
+        self.btn_reset_view.setEnabled(False)
+        self.hint_label.setText('Double-click a camera to enlarge it')
 
     def _on_time_changed(self, current_toa_s: float):
         """Request nearest frame for each camera when timeline advances."""
