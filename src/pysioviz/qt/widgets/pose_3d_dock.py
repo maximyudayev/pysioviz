@@ -3,6 +3,7 @@
 Independently dockable and tileable 3D OpenGL viewport.
 """
 
+import ast
 from typing import Optional
 import numpy as np
 import h5py
@@ -41,6 +42,57 @@ XSENS_BONES = [
 ]
 
 
+# Xsens MVN segment hierarchy (segment -> parent). Used to wire bones for recordings that
+# only contain a subset of the 23 segments (e.g. lower-body configurations).
+XSENS_SEGMENT_PARENTS = {
+    'Pelvis': None,
+    'L5': 'Pelvis',
+    'L3': 'L5',
+    'T12': 'L3',
+    'T8': 'T12',
+    'Neck': 'T8',
+    'Head': 'Neck',
+    'Right Shoulder': 'T8',
+    'Right Upper Arm': 'Right Shoulder',
+    'Right Forearm': 'Right Upper Arm',
+    'Right Hand': 'Right Forearm',
+    'Left Shoulder': 'T8',
+    'Left Upper Arm': 'Left Shoulder',
+    'Left Forearm': 'Left Upper Arm',
+    'Left Hand': 'Left Forearm',
+    'Right Upper Leg': 'Pelvis',
+    'Right Lower Leg': 'Right Upper Leg',
+    'Right Foot': 'Right Lower Leg',
+    'Right Toe': 'Right Foot',
+    'Left Upper Leg': 'Pelvis',
+    'Left Lower Leg': 'Left Upper Leg',
+    'Left Foot': 'Left Lower Leg',
+    'Left Toe': 'Left Foot',
+}
+
+
+def bones_from_segment_names(names) -> list:
+    """Connect each listed segment to its nearest ancestor that is also present.
+    `names` may be a sequence or a string repr of a list (as HERMES writes 'Data headings')."""
+    if isinstance(names, bytes):
+        names = names.decode()
+    if isinstance(names, str):
+        try:
+            names = ast.literal_eval(names)
+        except (ValueError, SyntaxError):
+            names = [s.strip(" '\"") for s in names.strip('[]').split(',')]
+    names = [n.decode() if isinstance(n, bytes) else str(n) for n in names]
+    index = {n: i for i, n in enumerate(names)}
+    bones = []
+    for i, name in enumerate(names):
+        parent = XSENS_SEGMENT_PARENTS.get(name)
+        while parent is not None and parent not in index:
+            parent = XSENS_SEGMENT_PARENTS.get(parent)
+        if parent is not None:
+            bones.append((index[parent], i))
+    return bones
+
+
 class Pose3DDock(QtWidgets.QDockWidget):
     """Dockable 3D OpenGL skeleton viewport displaying reconstructed human movement."""
 
@@ -63,6 +115,7 @@ class Pose3DDock(QtWidgets.QDockWidget):
         self._pose_toas: np.ndarray = np.empty(0, dtype=np.float64)
         self._pose_positions: Optional[h5py.Dataset] = None
         self._pose_h5_file: Optional[h5py.File] = None
+        self._bones = list(XSENS_BONES)
 
         # Camera framing settings: aim at skeleton mid-torso, minimal floor, full height
         self._target_pos = QtGui.QVector3D(0.0, 0.0, 0.85)
@@ -194,9 +247,16 @@ class Pose3DDock(QtWidgets.QDockWidget):
         self._pose_hdf5_path = hdf5_path
         try:
             self._pose_h5_file = h5py.File(hdf5_path, 'r')
-            if pos_ds_path in self._pose_h5_file and toa_ds_path in self._pose_h5_file:
+            pos_ds_path, toa_ds_path = self._resolve_pose_paths(self._pose_h5_file, pos_ds_path, toa_ds_path)
+            if pos_ds_path is None:
+                print(f'3D pose: no pose position/time datasets found in {hdf5_path}', flush=True)
+            else:
+                print(f'3D pose: using {pos_ds_path} with timestamps {toa_ds_path}', flush=True)
                 self._pose_positions = self._pose_h5_file[pos_ds_path]
                 self._pose_toas = np.asarray(self._pose_h5_file[toa_ds_path]).ravel().astype(np.float64)
+
+                headings = self._pose_positions.attrs.get('Data headings')
+                self._bones = bones_from_segment_names(headings) if headings is not None else list(XSENS_BONES)
 
                 # Compute skeleton height and center to frame the skeleton in full height with minimal ground
                 if len(self._pose_positions) > 0:
@@ -218,9 +278,40 @@ class Pose3DDock(QtWidgets.QDockWidget):
         except Exception as e:
             print(f'Error initializing 3D pose viewer: {e}', flush=True)
 
+    @staticmethod
+    def _resolve_pose_paths(h5: h5py.File, pos_ds_path: str, toa_ds_path: str):
+        """Prefer the requested (preprocessed) datasets; otherwise fall back to the raw
+        'xsens-pose' group, using 'toa_s' or 'process_time_s' as timestamps."""
+        if pos_ds_path in h5 and toa_ds_path in h5:
+            return pos_ds_path, toa_ds_path
+        for group in ('mvn-analyze/xsens_pose', 'mvn-analyze/xsens-pose'):
+            if f'{group}/position' not in h5:
+                continue
+            for toa_name in ('toa_s', 'process_time_s'):
+                if f'{group}/{toa_name}' in h5:
+                    return f'{group}/position', f'{group}/{toa_name}'
+        return None, None
+
     def _on_time_changed(self, current_toa_s: float):
         """Render 3D skeleton for nearest timestamp from Xsens pose dataset."""
         if self._pose_positions is not None and self._pose_toas.size > 0:
+            # Outside the pose recording: hide the skeleton instead of freezing on the first/last sample
+            margin_s = 0.5
+            in_range = self._pose_toas[0] - margin_s <= current_toa_s <= self._pose_toas[-1] + margin_s
+            self.skeleton_lines.setVisible(in_range)
+            self.joints_scatter.setVisible(in_range)
+            if not in_range:
+                start_rel = self._pose_toas[0] - self.playback_engine.min_toa_s
+                end_rel = self._pose_toas[-1] - self.playback_engine.min_toa_s
+                self.pose_status_badge.setText('NO DATA')
+                self.pose_status_badge.setStyleSheet('color: #f59e0b; font-size: 9px; font-weight: bold;')
+                self.footer_label.setText(
+                    f'Pose recorded {format_relative_time(max(0.0, start_rel))} – {format_relative_time(max(0.0, end_rel))}'
+                )
+                return
+            self.pose_status_badge.setText('TRACKING')
+            self.pose_status_badge.setStyleSheet('color: #22c55e; font-size: 9px; font-weight: bold;')
+
             idx = int(np.searchsorted(self._pose_toas, current_toa_s))
             if idx >= len(self._pose_toas):
                 idx = len(self._pose_toas) - 1
@@ -253,7 +344,7 @@ class Pose3DDock(QtWidgets.QDockWidget):
         self.joints_scatter.setData(pos=pts)
 
         line_pts = []
-        for i_start, i_end in XSENS_BONES:
+        for i_start, i_end in self._bones:
             if i_start < num_joints and i_end < num_joints:
                 line_pts.append(pts[i_start])
                 line_pts.append(pts[i_end])
