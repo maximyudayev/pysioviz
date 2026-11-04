@@ -4,6 +4,7 @@ Interfaces on-disk video files through VideoDecoderSubprocessManager and
 SharedVideoCircularBuffer, eliminating GUI blocking and GIL contention.
 """
 
+import os
 from typing import Optional, Tuple
 import threading
 import numpy as np
@@ -13,6 +14,13 @@ from PyQt6 import QtCore, QtGui
 
 from pysioviz.utils.cache import VideoDecoderSubprocessManager
 from pysioviz.utils.types import HwAccelEnum
+
+
+def resolve_hwaccel() -> Optional[str]:
+    """FFmpeg hardware decoder from the PYSIOVIZ_HWACCEL env var (default d3d12va).
+    'none' or an empty value selects software decoding."""
+    value = os.environ.get('PYSIOVIZ_HWACCEL', HwAccelEnum.D3D12VA.value).strip().lower()
+    return None if value in ('', 'none', 'software', 'cpu') else value
 
 
 class VideoSeekerWorker(QtCore.QThread):
@@ -26,7 +34,7 @@ class VideoSeekerWorker(QtCore.QThread):
         video_path: str,
         toas: np.ndarray,
         fps: float = 30.0,
-        hwaccel: str = HwAccelEnum.D3D12VA.value,
+        hwaccel: Optional[str] = None,
         prefetch_window_s: float = 2.0,
         target_height: Optional[int] = 480,
         target_width: Optional[int] = None,
@@ -36,7 +44,7 @@ class VideoSeekerWorker(QtCore.QThread):
         self.unique_id = unique_id
         self.video_path = video_path
         self.toas = np.asarray(toas).squeeze()
-        self.hwaccel = hwaccel
+        self.hwaccel = hwaccel if hwaccel is not None else resolve_hwaccel()
 
         # Get video properties via ffprobe
         self._orig_width, self._orig_height, self._fps, self._total_frames = self._get_video_properties(fallback_fps=fps)

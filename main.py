@@ -44,7 +44,16 @@ def main():
         default=os.environ.get('PYSIOVIZ_BASE_PATH', 'C:/Users/maxim/Desktop/prebeta/manual/raw/trial_0'),
         help='Path to multimodal recording session directory (containing HDF5 and MKV files)',
     )
+    parser.add_argument(
+        '--hwaccel',
+        type=str,
+        default=None,
+        help='FFmpeg hardware decoder (e.g. d3d11va, d3d12va, dxva2, cuda, qsv) or "none" for software. '
+        'Overrides the PYSIOVIZ_HWACCEL environment variable.',
+    )
     args = parser.parse_args()
+    if args.hwaccel is not None:
+        os.environ['PYSIOVIZ_HWACCEL'] = args.hwaccel
 
     # Native Qt PysiovizMainWindow Desktop App
     # Enable High DPI scaling
