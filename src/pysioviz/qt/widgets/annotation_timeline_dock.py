@@ -16,6 +16,7 @@ import pyqtgraph as pg
 
 from pysioviz.qt.playback_engine import PlaybackEngine
 from pysioviz.qt.time_axis_item import RelativeTimeAxisItem
+from pysioviz.qt.widgets.timeline_follow import ScrubberEdgeFollower
 from pysioviz.utils.time_utils import format_relative_time
 
 
@@ -384,6 +385,14 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
         self.scrubber_line.sigDragged.connect(self._on_scrubber_dragged)
         self.scrubber_line.sigPositionChangeFinished.connect(self._on_scrubber_released)
         self.plot_widget.addItem(self.scrubber_line)
+        # Pans the zoomed timeline so the scrubber stays on screen (edge drag, playback)
+        self.scrubber_follower = ScrubberEdgeFollower(
+            self.plot_widget,
+            self.scrubber_line,
+            self.playback_engine,
+            on_scrub=lambda rel_s: self.playback_engine.scrub_to(self.playback_engine.min_toa_s + rel_s),
+            parent=self,
+        )
 
         # Connect canvas clicks to clear active selection when clicking outside
         self.plot_widget.scene().sigMouseClicked.connect(self._on_scene_clicked)
@@ -613,6 +622,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
         if not self._is_dragging_scrubber:
             self._is_dragging_scrubber = True
             self.playback_engine.start_scrubbing()
+            self.scrubber_follower.drag_started()
 
         rel_pos = self.scrubber_line.value()
         target_toa_s = self.playback_engine.min_toa_s + rel_pos
@@ -621,6 +631,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
     def _on_scrubber_released(self):
         """Called when user releases scrubber line."""
         self._is_dragging_scrubber = False
+        self.scrubber_follower.drag_finished()
         rel_pos = self.scrubber_line.value()
         target_toa_s = self.playback_engine.min_toa_s + rel_pos
         self.playback_engine.finish_scrubbing(target_toa_s)
@@ -632,6 +643,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
 
         if not self._is_dragging_scrubber:
             self.scrubber_line.setValue(rel_s)
+            self.scrubber_follower.ensure_visible(rel_s)
 
         time_str = format_relative_time(rel_s)
         self.time_display.setText(f'{time_str} (ToA: {current_toa_s:.3f}s)')
