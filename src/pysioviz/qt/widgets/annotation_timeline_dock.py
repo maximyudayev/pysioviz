@@ -68,6 +68,10 @@ COLOR_PALETTE = [
 ]
 
 
+# Number of annotation tracks (GT 0 .. GT NUM_TRACKS-1)
+NUM_TRACKS = 3
+
+
 class ActivityMaskItem(pg.GraphicsObject):
     """Interactive activity segmentation mask confined to GT 0/1/2 tracks.
 
@@ -80,6 +84,7 @@ class ActivityMaskItem(pg.GraphicsObject):
     sigChanged = QtCore.pyqtSignal(object)
     sigDeleted = QtCore.pyqtSignal(object)
     sigDragFinished = QtCore.pyqtSignal(object)
+    sigContextMenu = QtCore.pyqtSignal(object, object)  # (mask, global screen QPoint)
 
     def __init__(
         self,
@@ -143,6 +148,15 @@ class ActivityMaskItem(pg.GraphicsObject):
         w = max(0.05, self.end_rel_s - self.start_rel_s)
         return QtCore.QRectF(self.start_rel_s, self.row - 0.35, w, 0.70)
 
+    def set_row(self, row: int):
+        """Move the mask to another track."""
+        row = max(0, min(2, int(row)))
+        if row != self.row:
+            self.prepareGeometryChange()
+            self.row = row
+            self.update()
+            self.sigChanged.emit(self)
+
     def set_active(self, active: bool):
         if self.is_active != active:
             self.is_active = active
@@ -168,6 +182,12 @@ class ActivityMaskItem(pg.GraphicsObject):
             self.sigSelected.emit(self)
             if self.is_active:
                 self._begin_drag(ev.pos())
+        elif ev.button() == QtCore.Qt.MouseButton.RightButton:
+            # Accepting here keeps the plot's own context menu from opening over the mask
+            ev.accept()
+            self.set_selected(True)
+            self.sigSelected.emit(self)
+            self.sigContextMenu.emit(self, ev.screenPos())
         else:
             super().mousePressEvent(ev)
 
@@ -607,6 +627,19 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
             self._is_mask_scrubbing = False
             self.playback_engine.finish_scrubbing(self.playback_engine.min_toa_s + mask._last_drag_focus_rel_s)
 
+    def _on_mask_context_menu(self, mask: ActivityMaskItem, screen_pos: QtCore.QPoint):
+        """Right-click menu on a mask: move it to another track, or delete it."""
+        menu = QtWidgets.QMenu(self)
+        menu.setToolTipsVisible(True)
+        for row in range(NUM_TRACKS):
+            action = menu.addAction(f'Move to Track GT {row}')
+            action.setEnabled(row != mask.row)
+            action.triggered.connect(lambda _=False, r=row: mask.set_row(r))
+        menu.addSeparator()
+        delete_action = menu.addAction('Delete')
+        delete_action.triggered.connect(self._on_delete_selected_mask)
+        menu.exec(screen_pos)
+
     def _on_delete_selected_mask(self):
         """Delete currently active annotation mask."""
         if self._selected_mask is not None:
@@ -720,6 +753,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
         mask_item.sigSelected.connect(self._on_mask_selected)
         mask_item.sigChanged.connect(self._on_mask_changed)
         mask_item.sigDragFinished.connect(self._on_mask_drag_finished)
+        mask_item.sigContextMenu.connect(self._on_mask_context_menu)
 
         interval = ActivityInterval(
             label=label,
