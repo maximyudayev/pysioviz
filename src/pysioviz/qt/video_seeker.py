@@ -25,6 +25,7 @@ def resolve_hwaccel() -> Optional[str]:
 
 DEFAULT_VIDEO_HEIGHT = 480
 DEFAULT_VIDEO_BUFFER_MB = 256.0
+DEFAULT_FOCUS_VIDEO_HEIGHT = 1080
 _NATIVE_HEIGHT_VALUES = ('native', 'full', 'original', 'source', '0')
 
 
@@ -47,6 +48,26 @@ def resolve_video_buffer_mb() -> float:
         return max(16.0, float(os.environ.get('PYSIOVIZ_VIDEO_BUFFER_MB', DEFAULT_VIDEO_BUFFER_MB)))
     except ValueError:
         return DEFAULT_VIDEO_BUFFER_MB
+
+
+def resolve_focus_video_height() -> Optional[int]:
+    """Decoded height for an enlarged camera from PYSIOVIZ_FOCUS_VIDEO_HEIGHT (default 1080).
+    'native' (or 0) decodes at the recording's own resolution. Never upscales."""
+    value = os.environ.get('PYSIOVIZ_FOCUS_VIDEO_HEIGHT', str(DEFAULT_FOCUS_VIDEO_HEIGHT)).strip().lower()
+    if value in _NATIVE_HEIGHT_VALUES:
+        return None
+    try:
+        return max(2, int(value))
+    except ValueError:
+        print(f'Invalid PYSIOVIZ_FOCUS_VIDEO_HEIGHT={value!r}, using {DEFAULT_FOCUS_VIDEO_HEIGHT}', flush=True)
+        return DEFAULT_FOCUS_VIDEO_HEIGHT
+
+
+def height_is_higher(a: Optional[int], b: Optional[int]) -> bool:
+    """True if decode height `a` is higher than `b`; None means native (highest)."""
+    if a is None:
+        return b is not None
+    return b is not None and a > b
 
 
 _FROM_ENV = object()  # sentinel: take the decoded height from PYSIOVIZ_VIDEO_HEIGHT
@@ -83,64 +104,109 @@ class VideoSeekerWorker(QtCore.QThread):
         if len(self.toas) > 0:
             self._total_frames = max(self._total_frames, len(self.toas))
 
-        # The ring buffer keeps `prefetch_window_s` of frames ahead of the requested frame and
-        # `lookbehind_window_s` behind it, so stepping backward frame by frame stays cached
         self._prefetch_window_s = prefetch_window_s
-        self._ahead_len = max(30, round(self._fps * self._prefetch_window_s))
-        self._behind_len = max(0, round(self._fps * lookbehind_window_s))
-        # Higher decode resolutions shrink both windows so the ring stays within the memory budget
-        scaled_w, scaled_h = VideoDecoderSubprocessManager._compute_scaled_dimensions(
-            self._orig_width, self._orig_height, target_width=target_width, target_height=target_height
-        )
-        frame_mb = scaled_w * scaled_h * 3 / (1024 * 1024)
-        budget_frames = int(resolve_video_buffer_mb() / max(frame_mb, 1e-6))
-        wanted = self._ahead_len + self._behind_len
-        if budget_frames < wanted:
-            scale = budget_frames / wanted
-            self._ahead_len = max(15, round(self._ahead_len * scale))
-            self._behind_len = max(0, round(self._behind_len * scale))
-        self._buf_len = self._ahead_len + self._behind_len
-        # A miss this many frames ahead of the running decoder waits instead of reseeking
-        self._wait_ahead_len = max(1, round(self._fps * 0.5))
+        self._lookbehind_window_s = lookbehind_window_s
+        self._target_width = target_width
+        self._decode_height: Optional[int] = target_height
         self._last_request_fid: Optional[int] = None
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pending_request: Optional[Tuple[int, float]] = None
+        # New decode height requested via set_decode_height (applied by the worker thread)
+        self._pending_resize: Optional[Tuple[Optional[int]]] = None
         self._running = True
+        # Guards self._decoder_mgr against being swapped while the GUI thread reads from it
+        self._mgr_lock = threading.Lock()
 
-        # Initialize background subprocess decoder with shared memory ring buffer. When Windows
-        # cannot commit that much shared memory, retry with a smaller ring instead of failing.
+        self._decoder_mgr = self._create_decoder(target_height)
+
+    def _create_decoder(self, target_height: Optional[int]) -> VideoDecoderSubprocessManager:
+        """Start a decoder subprocess with a ring buffer sized for `target_height`."""
+        # The ring buffer keeps `prefetch_window_s` of frames ahead of the requested frame and
+        # `lookbehind_window_s` behind it, so stepping backward frame by frame stays cached
+        ahead = max(30, round(self._fps * self._prefetch_window_s))
+        behind = max(0, round(self._fps * self._lookbehind_window_s))
+        # Higher decode resolutions shrink both windows so the ring stays within the memory budget
+        scaled_w, scaled_h = VideoDecoderSubprocessManager._compute_scaled_dimensions(
+            self._orig_width, self._orig_height, target_width=self._target_width, target_height=target_height
+        )
+        frame_mb = scaled_w * scaled_h * 3 / (1024 * 1024)
+        budget_frames = int(resolve_video_buffer_mb() / max(frame_mb, 1e-6))
+        if budget_frames < ahead + behind:
+            scale = budget_frames / (ahead + behind)
+            ahead = max(15, round(ahead * scale))
+            behind = max(0, round(behind * scale))
+
+        # When Windows cannot commit that much shared memory, retry with a smaller ring
         while True:
             try:
-                self._decoder_mgr = VideoDecoderSubprocessManager(
+                mgr = VideoDecoderSubprocessManager(
                     unique_id=self.unique_id,
                     video_path=self.video_path,
                     toas=self.toas,
                     fps=self._fps,
                     width=self._orig_width,
                     height=self._orig_height,
-                    buf_len=self._buf_len,
-                    ahead_len=self._ahead_len,
+                    buf_len=ahead + behind,
+                    ahead_len=ahead,
                     hwaccel=self.hwaccel,
                     target_height=target_height,
-                    target_width=target_width,
+                    target_width=self._target_width,
                 )
                 break
             except OSError as e:
-                if self._ahead_len <= 8:
+                if ahead <= 8:
                     raise
-                self._ahead_len = max(8, self._ahead_len // 2)
-                self._behind_len //= 2
-                self._buf_len = self._ahead_len + self._behind_len
+                ahead = max(8, ahead // 2)
+                behind //= 2
                 print(
                     f'[{self.unique_id}] Not enough memory for the frame cache ({e}); '
-                    f'retrying with {self._buf_len} frames',
+                    f'retrying with {ahead + behind} frames',
                     flush=True,
                 )
-        self._wait_ahead_len = min(self._wait_ahead_len, self._ahead_len)
-        self._width = self._decoder_mgr.width
-        self._height = self._decoder_mgr.height
+
+        self._ahead_len = ahead
+        self._behind_len = behind
+        self._buf_len = ahead + behind
+        # A miss this many frames ahead of the running decoder waits instead of reseeking
+        self._wait_ahead_len = min(max(1, round(self._fps * 0.5)), ahead)
+        self._width = mgr.width
+        self._height = mgr.height
+        return mgr
+
+    @property
+    def decode_height(self) -> Optional[int]:
+        """Height frames are decoded at (None = native resolution)."""
+        return self._decode_height
+
+    def set_decode_height(self, height: Optional[int]):
+        """Switch the decode resolution (None = native). The decoder restarts in the worker
+        thread and the current frame is shown again at the new resolution."""
+        with self._lock:
+            pending = self._pending_resize[0] if self._pending_resize is not None else self._decode_height
+            if height == pending:
+                return
+            self._pending_resize = (height,)
+            self._cond.notify()
+
+    def _apply_resize(self, height: Optional[int]):
+        """Worker thread: replace the decoder with one decoding at `height`."""
+        if height == self._decode_height:
+            return
+        try:
+            new_mgr = self._create_decoder(height)
+        except Exception as e:
+            print(f'[{self.unique_id}] Could not switch decode height to {height}: {e}', flush=True)
+            return
+        with self._mgr_lock:
+            old_mgr, self._decoder_mgr = self._decoder_mgr, new_mgr
+            self._decode_height = height
+        old_mgr.stop()
+        # Show the current frame again at the new resolution
+        with self._lock:
+            if self._pending_request is None and self._last_request_fid is not None:
+                self._pending_request = (self._last_request_fid, 0.0)
 
     @property
     def fps(self) -> float:
@@ -191,17 +257,20 @@ class VideoSeekerWorker(QtCore.QThread):
         cache misses are queued to the worker thread without blocking caller.
         """
         # Fast path: check if frame is already present in shared memory circular buffer
-        cached = self._decoder_mgr.get_frame(frame_id)
-        if cached is not None:
-            frame_arr, actual_toa = cached
-            h, w = frame_arr.shape[:2]
-            image = QtGui.QImage(
-                frame_arr.data,
-                w,
-                h,
-                w * 3,
-                QtGui.QImage.Format.Format_RGB888,
-            ).copy()
+        image = None
+        with self._mgr_lock:
+            cached = self._decoder_mgr.get_frame(frame_id)
+            if cached is not None:
+                frame_arr, actual_toa = cached
+                h, w = frame_arr.shape[:2]
+                image = QtGui.QImage(
+                    frame_arr.data,
+                    w,
+                    h,
+                    w * 3,
+                    QtGui.QImage.Format.Format_RGB888,
+                ).copy()
+        if image is not None:
             self.frame_ready.emit(self.unique_id, frame_id, actual_toa, image)
             self._last_request_fid = frame_id
             return
@@ -215,12 +284,21 @@ class VideoSeekerWorker(QtCore.QThread):
         """Worker thread processing cache-miss seek requests."""
         while self._running:
             with self._cond:
-                while self._running and self._pending_request is None:
+                while self._running and self._pending_request is None and self._pending_resize is None:
                     self._cond.wait(timeout=0.05)
 
                 if not self._running:
                     break
 
+                resize = self._pending_resize
+                self._pending_resize = None
+
+            if resize is not None:
+                self._apply_resize(resize[0])
+
+            with self._lock:
+                if self._pending_request is None:
+                    continue
                 target_frame_id, target_toa_s = self._pending_request
                 self._pending_request = None
 

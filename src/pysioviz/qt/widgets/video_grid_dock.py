@@ -9,7 +9,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from PyQt6 import QtCore, QtGui, QtWidgets
-from pysioviz.qt.video_seeker import VideoSeekerWorker
+from pysioviz.qt.video_seeker import VideoSeekerWorker, height_is_higher, resolve_focus_video_height
 from pysioviz.qt.playback_engine import PlaybackEngine
 from pysioviz.utils.time_utils import format_relative_time
 
@@ -306,6 +306,8 @@ class VideoGridDock(QtWidgets.QDockWidget):
         )
 
         self._workers: Dict[str, VideoSeekerWorker] = {}
+        # Normal decode height of each camera, restored when it is no longer enlarged
+        self._base_heights: Dict[str, Optional[int]] = {}
         self._viewports: Dict[str, CameraViewportWidget] = {}
         self._containers: Dict[str, AspectRatioContainer] = {}
 
@@ -394,14 +396,26 @@ class VideoGridDock(QtWidgets.QDockWidget):
             self.reset_view()
             return
         self.grid_widget.set_focus_camera(cam_id)
+        self._apply_focus_quality()
         self.btn_reset_view.setEnabled(True)
         self.hint_label.setText(f'{self._viewports[cam_id].label_name} enlarged · double-click another camera to switch')
 
     def reset_view(self):
         """Restore the original 2x2 camera grid."""
         self.grid_widget.set_focus_camera(None)
+        self._apply_focus_quality()
         self.btn_reset_view.setEnabled(False)
         self.hint_label.setText('Double-click a camera to enlarge it')
+
+    def _apply_focus_quality(self):
+        """Decode the enlarged camera at the higher focus resolution, all others at their normal one."""
+        focus_height = resolve_focus_video_height()
+        for cam_id, worker in self._workers.items():
+            base_height = self._base_heights.setdefault(cam_id, worker.decode_height)
+            if cam_id == self.grid_widget.focused_id and height_is_higher(focus_height, base_height):
+                worker.set_decode_height(focus_height)
+            else:
+                worker.set_decode_height(base_height)
 
     def _on_time_changed(self, current_toa_s: float):
         """Request nearest frame for each camera when timeline advances."""
