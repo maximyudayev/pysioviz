@@ -36,6 +36,13 @@ Locally run dashboard for visualization, inspection and annotation of realtime p
    1. [Install FFmpeg](#ffmpeg)
    1. Run out of VS Code in regular or debug mode
 
+### Video quality and decoding
+Videos are decoded at 480 px height by default to keep playback smooth with several cameras. Pass `--video-height 720` (or `1080`, or `native`) for sharper video, at the cost of more decoding work and memory; the frame cache per video is capped at 256 MB (`PYSIOVIZ_VIDEO_BUFFER_MB`), so at higher resolutions fewer frames are cached around the playhead. `--hwaccel` selects the FFmpeg hardware decoder (`d3d11va`, `dxva2`, `cuda`, ..., or `none`). Both can also be set with the `PYSIOVIZ_VIDEO_HEIGHT` / `PYSIOVIZ_HWACCEL` environment variables.
+
+```bash
+uv run python main.py --base-path <session dir> --video-height 720 --hwaccel d3d11va
+```
+
 ### FFmpeg
 To process video files, you will have to install [FFmpeg](https://ffmpeg.org/).
 

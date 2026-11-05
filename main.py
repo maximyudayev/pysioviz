@@ -51,9 +51,19 @@ def main():
         help='FFmpeg hardware decoder (e.g. d3d11va, d3d12va, dxva2, cuda, qsv) or "none" for software. '
         'Overrides the PYSIOVIZ_HWACCEL environment variable.',
     )
+    parser.add_argument(
+        '--video-height',
+        type=str,
+        default=None,
+        help='Height in pixels that videos are decoded at (default 480; e.g. 720, 1080), or "native" '
+        'for the recording resolution. Higher is sharper but uses more CPU/GPU and memory. '
+        'Overrides the PYSIOVIZ_VIDEO_HEIGHT environment variable.',
+    )
     args = parser.parse_args()
     if args.hwaccel is not None:
         os.environ['PYSIOVIZ_HWACCEL'] = args.hwaccel
+    if args.video_height is not None:
+        os.environ['PYSIOVIZ_VIDEO_HEIGHT'] = args.video_height
 
     # Native Qt PysiovizMainWindow Desktop App
     # Enable High DPI scaling

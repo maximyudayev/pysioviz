@@ -23,6 +23,35 @@ def resolve_hwaccel() -> Optional[str]:
     return None if value in ('', 'none', 'software', 'cpu') else value
 
 
+DEFAULT_VIDEO_HEIGHT = 480
+DEFAULT_VIDEO_BUFFER_MB = 256.0
+_NATIVE_HEIGHT_VALUES = ('native', 'full', 'original', 'source', '0')
+
+
+def resolve_video_height() -> Optional[int]:
+    """Decoded video height in pixels from the PYSIOVIZ_VIDEO_HEIGHT env var (default 480).
+    'native' (or 0) decodes at the recording's own resolution. Never upscales."""
+    value = os.environ.get('PYSIOVIZ_VIDEO_HEIGHT', str(DEFAULT_VIDEO_HEIGHT)).strip().lower()
+    if value in _NATIVE_HEIGHT_VALUES:
+        return None
+    try:
+        return max(2, int(value))
+    except ValueError:
+        print(f'Invalid PYSIOVIZ_VIDEO_HEIGHT={value!r}, using {DEFAULT_VIDEO_HEIGHT}', flush=True)
+        return DEFAULT_VIDEO_HEIGHT
+
+
+def resolve_video_buffer_mb() -> float:
+    """Frame cache budget per video stream in MB from PYSIOVIZ_VIDEO_BUFFER_MB (default 256)."""
+    try:
+        return max(16.0, float(os.environ.get('PYSIOVIZ_VIDEO_BUFFER_MB', DEFAULT_VIDEO_BUFFER_MB)))
+    except ValueError:
+        return DEFAULT_VIDEO_BUFFER_MB
+
+
+_FROM_ENV = object()  # sentinel: take the decoded height from PYSIOVIZ_VIDEO_HEIGHT
+
+
 class VideoSeekerWorker(QtCore.QThread):
     """Background worker fetching on-demand frames via subprocess and shared memory."""
 
@@ -37,7 +66,7 @@ class VideoSeekerWorker(QtCore.QThread):
         hwaccel: Optional[str] = None,
         prefetch_window_s: float = 2.0,
         lookbehind_window_s: float = 1.0,
-        target_height: Optional[int] = 480,
+        target_height=_FROM_ENV,
         target_width: Optional[int] = None,
         parent: Optional[QtCore.QObject] = None,
     ):
@@ -46,6 +75,8 @@ class VideoSeekerWorker(QtCore.QThread):
         self.video_path = video_path
         self.toas = np.asarray(toas).squeeze()
         self.hwaccel = hwaccel if hwaccel is not None else resolve_hwaccel()
+        if target_height is _FROM_ENV:
+            target_height = resolve_video_height()
 
         # Get video properties via ffprobe
         self._orig_width, self._orig_height, self._fps, self._total_frames = self._get_video_properties(fallback_fps=fps)
@@ -57,6 +88,17 @@ class VideoSeekerWorker(QtCore.QThread):
         self._prefetch_window_s = prefetch_window_s
         self._ahead_len = max(30, round(self._fps * self._prefetch_window_s))
         self._behind_len = max(0, round(self._fps * lookbehind_window_s))
+        # Higher decode resolutions shrink both windows so the ring stays within the memory budget
+        scaled_w, scaled_h = VideoDecoderSubprocessManager._compute_scaled_dimensions(
+            self._orig_width, self._orig_height, target_width=target_width, target_height=target_height
+        )
+        frame_mb = scaled_w * scaled_h * 3 / (1024 * 1024)
+        budget_frames = int(resolve_video_buffer_mb() / max(frame_mb, 1e-6))
+        wanted = self._ahead_len + self._behind_len
+        if budget_frames < wanted:
+            scale = budget_frames / wanted
+            self._ahead_len = max(15, round(self._ahead_len * scale))
+            self._behind_len = max(0, round(self._behind_len * scale))
         self._buf_len = self._ahead_len + self._behind_len
         # A miss this many frames ahead of the running decoder waits instead of reseeking
         self._wait_ahead_len = max(1, round(self._fps * 0.5))
@@ -67,20 +109,36 @@ class VideoSeekerWorker(QtCore.QThread):
         self._pending_request: Optional[Tuple[int, float]] = None
         self._running = True
 
-        # Initialize background subprocess decoder with shared memory ring buffer
-        self._decoder_mgr = VideoDecoderSubprocessManager(
-            unique_id=self.unique_id,
-            video_path=self.video_path,
-            toas=self.toas,
-            fps=self._fps,
-            width=self._orig_width,
-            height=self._orig_height,
-            buf_len=self._buf_len,
-            ahead_len=self._ahead_len,
-            hwaccel=self.hwaccel,
-            target_height=target_height,
-            target_width=target_width,
-        )
+        # Initialize background subprocess decoder with shared memory ring buffer. When Windows
+        # cannot commit that much shared memory, retry with a smaller ring instead of failing.
+        while True:
+            try:
+                self._decoder_mgr = VideoDecoderSubprocessManager(
+                    unique_id=self.unique_id,
+                    video_path=self.video_path,
+                    toas=self.toas,
+                    fps=self._fps,
+                    width=self._orig_width,
+                    height=self._orig_height,
+                    buf_len=self._buf_len,
+                    ahead_len=self._ahead_len,
+                    hwaccel=self.hwaccel,
+                    target_height=target_height,
+                    target_width=target_width,
+                )
+                break
+            except OSError as e:
+                if self._ahead_len <= 8:
+                    raise
+                self._ahead_len = max(8, self._ahead_len // 2)
+                self._behind_len //= 2
+                self._buf_len = self._ahead_len + self._behind_len
+                print(
+                    f'[{self.unique_id}] Not enough memory for the frame cache ({e}); '
+                    f'retrying with {self._buf_len} frames',
+                    flush=True,
+                )
+        self._wait_ahead_len = min(self._wait_ahead_len, self._ahead_len)
         self._width = self._decoder_mgr.width
         self._height = self._decoder_mgr.height
 
