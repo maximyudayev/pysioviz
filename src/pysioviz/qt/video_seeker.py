@@ -36,6 +36,7 @@ class VideoSeekerWorker(QtCore.QThread):
         fps: float = 30.0,
         hwaccel: Optional[str] = None,
         prefetch_window_s: float = 2.0,
+        lookbehind_window_s: float = 1.0,
         target_height: Optional[int] = 480,
         target_width: Optional[int] = None,
         parent: Optional[QtCore.QObject] = None,
@@ -51,8 +52,15 @@ class VideoSeekerWorker(QtCore.QThread):
         if len(self.toas) > 0:
             self._total_frames = max(self._total_frames, len(self.toas))
 
+        # The ring buffer keeps `prefetch_window_s` of frames ahead of the requested frame and
+        # `lookbehind_window_s` behind it, so stepping backward frame by frame stays cached
         self._prefetch_window_s = prefetch_window_s
-        self._buf_len = max(30, round(self._fps * self._prefetch_window_s))
+        self._ahead_len = max(30, round(self._fps * self._prefetch_window_s))
+        self._behind_len = max(0, round(self._fps * lookbehind_window_s))
+        self._buf_len = self._ahead_len + self._behind_len
+        # A miss this many frames ahead of the running decoder waits instead of reseeking
+        self._wait_ahead_len = max(1, round(self._fps * 0.5))
+        self._last_request_fid: Optional[int] = None
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -68,6 +76,7 @@ class VideoSeekerWorker(QtCore.QThread):
             width=self._orig_width,
             height=self._orig_height,
             buf_len=self._buf_len,
+            ahead_len=self._ahead_len,
             hwaccel=self.hwaccel,
             target_height=target_height,
             target_width=target_width,
@@ -136,6 +145,7 @@ class VideoSeekerWorker(QtCore.QThread):
                 QtGui.QImage.Format.Format_RGB888,
             ).copy()
             self.frame_ready.emit(self.unique_id, frame_id, actual_toa, image)
+            self._last_request_fid = frame_id
             return
 
         # Slow path: queue seek request to worker thread
@@ -156,8 +166,17 @@ class VideoSeekerWorker(QtCore.QThread):
                 target_frame_id, target_toa_s = self._pending_request
                 self._pending_request = None
 
-            # Request seek from decoder subprocess
-            self._decoder_mgr.request_seek(target_frame_id)
+            prev_fid = self._last_request_fid
+            self._last_request_fid = target_frame_id
+            if self._decoder_mgr.is_decoding_toward(target_frame_id, self._wait_ahead_len):
+                # The running decoder reaches this frame shortly; respawning FFmpeg would be slower
+                self._decoder_mgr.get_frame(target_frame_id)  # moves the read head, releasing backpressure
+            elif prev_fid is not None and target_frame_id < prev_fid:
+                # Moving backward: decode from one look-behind window earlier, so the following
+                # backward steps are served from the ring instead of a new seek each frame
+                self._decoder_mgr.request_seek(target_frame_id, target_frame_id - self._behind_len)
+            else:
+                self._decoder_mgr.request_seek(target_frame_id)
             res = self._decoder_mgr.wait_for_frame(target_frame_id, timeout_s=2.5)
             if res is not None:
                 frame_arr, actual_toa = res

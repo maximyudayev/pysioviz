@@ -147,8 +147,16 @@ def _video_decoder_worker_entry(
     new_frame_event: Any,
     metadata_lock: Any,
     hwaccel: Optional[str] = None,
+    ahead_len: Optional[int] = None,
+    decode_head: Any = None,
 ):
-    """Subprocess main loop: streams FFmpeg raw RGB frames into shared memory."""
+    """Subprocess main loop: streams FFmpeg raw RGB frames into shared memory.
+
+    The ring holds `ahead_len` frames at and after the read head, and the remaining
+    `buf_len - ahead_len` slots keep the frames just behind it, so stepping backward
+    hits the cache instead of respawning FFmpeg."""
+    if ahead_len is None or not (0 < ahead_len <= buf_len):
+        ahead_len = buf_len
     try:
         shm = shared_memory.SharedMemory(name=shm_name)
         frame_bytes = width * height * 3
@@ -193,12 +201,10 @@ def _video_decoder_worker_entry(
                     ffmpeg_proc = None
 
                 cur_fid = max(0, seek_target)
-
-                # Invalidate buffer slots
-                with metadata_lock:
-                    for i in range(buf_len):
-                        slot_valid[i] = 0
-                        slot_fids[i] = -1
+                # Slots are tagged with their frame id, so frames decoded before the seek stay
+                # valid (and reusable) until the new stream overwrites their slot
+                if decode_head is not None:
+                    decode_head.value = cur_fid
 
                 # Calculate relative start timestamp in video file (0.0 at file start)
                 start_s = max(0.0, cur_fid / fps)
@@ -232,14 +238,19 @@ def _video_decoder_worker_entry(
 
             # 3. Stream frames if FFmpeg is active
             if ffmpeg_proc is not None:
-                # Backpressure: don't get more than buf_len ahead of read_head
+                # Backpressure: stay at most ahead_len frames ahead of read_head, which keeps
+                # the buf_len - ahead_len frames behind the read head cached
                 with metadata_lock:
                     rh = read_head.value
-                if (cur_fid - rh) >= buf_len:
+                if (cur_fid - rh) >= ahead_len:
                     time.sleep(0.005)
                     continue
 
                 slot_idx = cur_fid % buf_len
+                # Invalidate the slot before overwriting it so readers never see a torn frame
+                with metadata_lock:
+                    slot_valid[slot_idx] = 0
+                    slot_fids[slot_idx] = -1
                 view = memoryview(frames[slot_idx])
                 try:
                     nread = ffmpeg_proc.stdout.readinto(view)
@@ -267,6 +278,8 @@ def _video_decoder_worker_entry(
                         ffmpeg_proc = None
                         continue
                     ffmpeg_proc = None
+                    if decode_head is not None:
+                        decode_head.value = -1
                 else:
                     # Calculate timestamp for this frame
                     if toas_len > 0 and 0 <= cur_fid < toas_len:
@@ -282,6 +295,8 @@ def _video_decoder_worker_entry(
 
                     new_frame_event.set()
                     cur_fid += 1
+                    if decode_head is not None:
+                        decode_head.value = cur_fid
             else:
                 time.sleep(0.005)
 
@@ -355,6 +370,7 @@ class VideoDecoderSubprocessManager:
         hwaccel: Optional[Union[str, HwAccelEnum]] = HwAccelEnum.D3D12VA.value,
         target_height: Optional[int] = 480,
         target_width: Optional[int] = None,
+        ahead_len: Optional[int] = None,
     ):
         self.unique_id = unique_id
         self.video_path = video_path
@@ -363,6 +379,10 @@ class VideoDecoderSubprocessManager:
         self.orig_width = int(width)
         self.orig_height = int(height)
         self.buf_len = int(buf_len)
+        # Frames decoded ahead of the read head; the rest of the ring keeps frames behind it
+        self.ahead_len = int(ahead_len) if ahead_len else self.buf_len
+        self.ahead_len = max(1, min(self.ahead_len, self.buf_len))
+        self.behind_len = self.buf_len - self.ahead_len
         if isinstance(hwaccel, HwAccelEnum):
             self.hwaccel: Optional[str] = hwaccel.value
         else:
@@ -402,6 +422,8 @@ class VideoDecoderSubprocessManager:
         self.read_head = mp.Value('q', 0)
         self.new_frame_event = mp.Event()
         self.metadata_lock = mp.Lock()
+        # Next frame id the decoder will write, or -1 while it is idle
+        self.decode_head = mp.Value('q', -1, lock=False)
 
         # Start subprocess
         self.process = mp.Process(
@@ -423,6 +445,8 @@ class VideoDecoderSubprocessManager:
                 self.new_frame_event,
                 self.metadata_lock,
                 self.hwaccel,
+                self.ahead_len,
+                self.decode_head,
             ),
             daemon=True,
         )
@@ -430,11 +454,22 @@ class VideoDecoderSubprocessManager:
         # Pre-seed buffer from frame 0
         self.request_seek(0)
 
-    def request_seek(self, frame_id: int):
-        """Request the decoding subprocess to seek to target frame."""
+    def request_seek(self, frame_id: int, start_fid: Optional[int] = None):
+        """Request the decoding subprocess to seek to target frame.
+
+        Decoding starts at `start_fid` (default: the target itself); starting a little
+        before the target pre-fills the look-behind part of the ring for backward stepping.
+        """
+        start = frame_id if start_fid is None else max(0, min(int(start_fid), frame_id))
         with self.metadata_lock:
             self.read_head.value = frame_id
-        self.cmd_queue.put(('seek', frame_id))
+        self.cmd_queue.put(('seek', start))
+
+    def is_decoding_toward(self, frame_id: int, max_ahead: int) -> bool:
+        """True when the running decoder will reach `frame_id` within `max_ahead` frames,
+        in which case waiting is cheaper than respawning FFmpeg with a new seek."""
+        head = self.decode_head.value
+        return head >= 0 and head <= frame_id < head + max_ahead
 
     def get_frame(self, frame_id: int) -> Optional[Tuple[np.ndarray, float]]:
         """Instant O(1) lookup of a frame from shared memory."""
