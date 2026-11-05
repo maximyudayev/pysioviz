@@ -72,11 +72,13 @@ class ActivityMaskItem(pg.GraphicsObject):
 
     Single-click selects and highlights for inspection/deletion.
     Double-click activates dragging (horizontally in time and vertically between tracks GT 0/1/2).
+    While dragging, `drag_focus_rel_s` is the edge being edited, so the data views can follow it.
     """
 
     sigSelected = QtCore.pyqtSignal(object)
     sigChanged = QtCore.pyqtSignal(object)
     sigDeleted = QtCore.pyqtSignal(object)
+    sigDragFinished = QtCore.pyqtSignal(object)
 
     def __init__(
         self,
@@ -105,7 +107,35 @@ class ActivityMaskItem(pg.GraphicsObject):
         self._orig_start = self.start_rel_s
         self._orig_end = self.end_rel_s
         self._orig_row = self.row
+        # Scrubber position captured when a drag starts. Snapping uses this fixed value because
+        # the scrubber itself follows the dragged edge during the drag.
+        self._snap_target: Optional[float] = None
+        self._last_drag_focus_rel_s: float = self.start_rel_s  # dragged edge at the end of the last drag
         self.setAcceptHoverEvents(True)
+
+    @property
+    def is_dragging(self) -> bool:
+        return self._drag_mode is not None
+
+    @property
+    def drag_focus_rel_s(self) -> float:
+        """Time of the edge being dragged: the end when resizing the right edge, else the start."""
+        return self.end_rel_s if self._drag_mode == 'right' else self.start_rel_s
+
+    def _begin_drag(self, pos: QtCore.QPointF):
+        rect = self.boundingRect()
+        margin = max(0.1, rect.width() * 0.10)
+        if abs(pos.x() - rect.left()) < margin:
+            self._drag_mode = 'left'
+        elif abs(pos.x() - rect.right()) < margin:
+            self._drag_mode = 'right'
+        else:
+            self._drag_mode = 'move'
+        self._drag_start_pos = pos
+        self._orig_start = self.start_rel_s
+        self._orig_end = self.end_rel_s
+        self._orig_row = self.row
+        self._snap_target = self.scrubber_getter() if self.scrubber_getter is not None else None
 
     def boundingRect(self) -> QtCore.QRectF:
         """Data coordinates bounding rect."""
@@ -136,38 +166,14 @@ class ActivityMaskItem(pg.GraphicsObject):
             self.set_selected(True)
             self.sigSelected.emit(self)
             if self.is_active:
-                rect = self.boundingRect()
-                pos = ev.pos()
-                margin = max(0.1, rect.width() * 0.10)
-                if abs(pos.x() - rect.left()) < margin:
-                    self._drag_mode = 'left'
-                elif abs(pos.x() - rect.right()) < margin:
-                    self._drag_mode = 'right'
-                else:
-                    self._drag_mode = 'move'
-                self._drag_start_pos = pos
-                self._orig_start = self.start_rel_s
-                self._orig_end = self.end_rel_s
-                self._orig_row = self.row
+                self._begin_drag(ev.pos())
         else:
             super().mousePressEvent(ev)
 
     def mouseDoubleClickEvent(self, ev: QtWidgets.QGraphicsSceneMouseEvent):
         if ev.button() == QtCore.Qt.MouseButton.LeftButton:
             self.set_active(True)
-            rect = self.boundingRect()
-            pos = ev.pos()
-            margin = max(0.1, rect.width() * 0.10)
-            if abs(pos.x() - rect.left()) < margin:
-                self._drag_mode = 'left'
-            elif abs(pos.x() - rect.right()) < margin:
-                self._drag_mode = 'right'
-            else:
-                self._drag_mode = 'move'
-            self._drag_start_pos = pos
-            self._orig_start = self.start_rel_s
-            self._orig_end = self.end_rel_s
-            self._orig_row = self.row
+            self._begin_drag(ev.pos())
             ev.accept()
         else:
             super().mouseDoubleClickEvent(ev)
@@ -185,17 +191,17 @@ class ActivityMaskItem(pg.GraphicsObject):
                 self.row = max(0, min(2, new_row))
             elif self._drag_mode == 'left':
                 new_start = self._orig_start + delta.x()
-                # Magnetic snapping to playback scrubber line
-                if self.scrubber_getter is not None and self.snap_threshold_s > 0:
-                    scrubber_pos = self.scrubber_getter()
+                # Magnetic snapping to the scrubber position from when the drag started
+                if self._snap_target is not None and self.snap_threshold_s > 0:
+                    scrubber_pos = self._snap_target
                     if abs(new_start - scrubber_pos) <= self.snap_threshold_s and scrubber_pos < self.end_rel_s:
                         new_start = scrubber_pos
                 self.start_rel_s = min(max(0.0, new_start), self.end_rel_s - 0.1)
             elif self._drag_mode == 'right':
                 new_end = self._orig_end + delta.x()
-                # Magnetic snapping to playback scrubber line
-                if self.scrubber_getter is not None and self.snap_threshold_s > 0:
-                    scrubber_pos = self.scrubber_getter()
+                # Magnetic snapping to the scrubber position from when the drag started
+                if self._snap_target is not None and self.snap_threshold_s > 0:
+                    scrubber_pos = self._snap_target
                     if abs(new_end - scrubber_pos) <= self.snap_threshold_s and scrubber_pos > self.start_rel_s:
                         new_end = scrubber_pos
                 self.end_rel_s = max(new_end, self.start_rel_s + 0.1)
@@ -207,9 +213,13 @@ class ActivityMaskItem(pg.GraphicsObject):
 
     def mouseReleaseEvent(self, ev: QtWidgets.QGraphicsSceneMouseEvent):
         if self._drag_mode is not None:
+            focus = self.drag_focus_rel_s
             self._drag_mode = None
             self._drag_start_pos = None
+            self._snap_target = None
             self.sigChanged.emit(self)
+            self._last_drag_focus_rel_s = focus
+            self.sigDragFinished.emit(self)
         ev.accept()
 
     def paint(self, painter: QtGui.QPainter, option, widget):
@@ -289,6 +299,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
             self._label_colors[act] = COLOR_PALETTE[i % len(COLOR_PALETTE)]
 
         self._is_dragging_scrubber = False
+        self._is_mask_scrubbing = False  # playback follows a mask edge being dragged
 
         self._build_ui()
 
@@ -573,7 +584,19 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
                 inv.end_toa_s = self.playback_engine.min_toa_s + mask.end_rel_s
                 inv.row = mask.row
                 break
+        # Seek all data views to the edge being dragged so the annotator sees the frame there
+        if mask.is_dragging:
+            if not self._is_mask_scrubbing:
+                self._is_mask_scrubbing = True
+                self.playback_engine.start_scrubbing()
+            self.playback_engine.scrub_to(self.playback_engine.min_toa_s + mask.drag_focus_rel_s)
         self._on_mask_selected(mask)
+
+    def _on_mask_drag_finished(self, mask: ActivityMaskItem):
+        """Land playback exactly on the dragged edge's final position (full-quality frame)."""
+        if self._is_mask_scrubbing:
+            self._is_mask_scrubbing = False
+            self.playback_engine.finish_scrubbing(self.playback_engine.min_toa_s + mask._last_drag_focus_rel_s)
 
     def _on_delete_selected_mask(self):
         """Delete currently active annotation mask."""
@@ -684,6 +707,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
         )
         mask_item.sigSelected.connect(self._on_mask_selected)
         mask_item.sigChanged.connect(self._on_mask_changed)
+        mask_item.sigDragFinished.connect(self._on_mask_drag_finished)
 
         interval = ActivityInterval(
             label=label,
