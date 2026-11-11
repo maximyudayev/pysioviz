@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None):
         '--overlay-zarr',
         type=str,
         default=None,
-        help='Optional explicit path to Stage 1 masks_and_crops.zarr store',
+        help='Optional explicit path to Stage 1 masks_and_kp2d.zarr store',
     )
     parser.add_argument(
         '--no-masks',

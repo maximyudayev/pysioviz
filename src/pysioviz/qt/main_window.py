@@ -403,7 +403,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
             p = Path(file_path)
             mgr = PipelineOverlayManager(
                 parquet_path=p,
-                zarr_path=p.parent / 'masks_and_crops.zarr' if (p.parent / 'masks_and_crops.zarr').exists() else None,
+                zarr_path=p.parent / 'masks_and_kp2d.zarr' if (p.parent / 'masks_and_kp2d.zarr').exists() else None,
             )
             if mgr and mgr._frame_data:
                 self.overlay_manager = mgr
@@ -652,13 +652,13 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
             except Exception as e:
                 print(f'Error loading revalexo sensors: {e}', flush=True)
 
-        # 5. Pipeline Computer Vision Overlays (frame_index.parquet & masks_and_crops.zarr)
+        # 5. Pipeline Computer Vision Overlays (frame_index.parquet & masks_and_kp2d.zarr)
         overlay_mgr: Optional[PipelineOverlayManager] = None
         if self.overlay_parquet or self.overlay_zarr or self.pipeline_dir:
             p_dir = Path(self.pipeline_dir) if self.pipeline_dir else path
             overlay_mgr = PipelineOverlayManager(
                 parquet_path=self.overlay_parquet or (p_dir / '01_ingestion' / 'frame_index.parquet'),
-                zarr_path=self.overlay_zarr or (p_dir / '01_ingestion' / 'masks_and_crops.zarr'),
+                zarr_path=self.overlay_zarr or (p_dir / '01_ingestion' / 'masks_and_kp2d.zarr'),
             )
         if overlay_mgr is None or not overlay_mgr._frame_data:
             overlay_mgr = PipelineOverlayManager.discover(path)

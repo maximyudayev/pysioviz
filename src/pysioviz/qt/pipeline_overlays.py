@@ -138,10 +138,10 @@ class PipelineOverlayManager:
             root / '..' / '01_ingestion' / 'frame_index.parquet',
         ]
         candidates_zarr = [
-            root / '01_ingestion' / 'masks_and_crops.zarr',
-            root / 'masks_and_crops.zarr',
-            root.parent / '01_ingestion' / 'masks_and_crops.zarr',
-            root / '..' / '01_ingestion' / 'masks_and_crops.zarr',
+            root / '01_ingestion' / 'masks_and_kp2d.zarr',
+            root / 'masks_and_kp2d.zarr',
+            root.parent / '01_ingestion' / 'masks_and_kp2d.zarr',
+            root / '..' / '01_ingestion' / 'masks_and_kp2d.zarr',
         ]
         candidates_dense = [
             root / '03_landmarks_2d_3d' / 'dense_observations.zarr',
@@ -236,7 +236,7 @@ class PipelineOverlayManager:
             print(f'[PipelineOverlayManager] Error loading parquet {self.parquet_path}: {e}', flush=True)
 
     def _open_zarr(self):
-        """Open masks_and_crops.zarr and optional dense_observations.zarr in read-only mode and preload arrays."""
+        """Open masks_and_kp2d.zarr and optional dense_observations.zarr in read-only mode and preload arrays."""
         if not HAS_ZARR:
             return
 
