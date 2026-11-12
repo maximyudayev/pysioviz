@@ -17,7 +17,12 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from PyQt6 import QtGui
+try:
+    from PyQt6 import QtGui
+    HAS_PYQT6 = True
+except ImportError:
+    QtGui = None  # type: ignore[assignment]
+    HAS_PYQT6 = False
 
 try:
     import pyarrow.parquet as pq
@@ -61,6 +66,12 @@ class FrameOverlayData:
     keypoints_2d: Optional[np.ndarray] = None  # (K, 2) float32 in full-frame pixels
     keypoint_confs: Optional[np.ndarray] = None  # (K,) float32
     bone_polylines: Optional[List[List[Tuple[float, float]]]] = None
+    track_id: int = -1
+    target_prob: float = 0.0
+    reid_margin: float = 0.0
+    det_score: float = 0.0
+    assoc_state: int = 0
+    all_detections: Optional[List[Dict[str, Any]]] = None
 
 
 class PipelineOverlayManager:
@@ -72,9 +83,21 @@ class PipelineOverlayManager:
         zarr_path: Optional[str | Path] = None,
         dense_zarr_path: Optional[str | Path] = None,
         telemetry_dir: Optional[str | Path] = None,
+        detections_parquet_path: Optional[str | Path] = None,
         max_mask_cache_size: int = 1024,
     ):
         self.parquet_path: Optional[Path] = Path(parquet_path) if parquet_path else None
+        self.detections_parquet_path: Optional[Path] = (
+            Path(detections_parquet_path) if detections_parquet_path else None
+        )
+        if (
+            self.detections_parquet_path is None
+            and self.parquet_path is not None
+            and self.parquet_path.parent.exists()
+        ):
+            cand_det = self.parquet_path.parent / 'detections.parquet'
+            if cand_det.exists() and cand_det != self.parquet_path:
+                self.detections_parquet_path = cand_det
         self.zarr_path: Optional[Path] = Path(zarr_path) if zarr_path else None
         self.dense_zarr_path: Optional[Path] = Path(dense_zarr_path) if dense_zarr_path else None
         self.telemetry_dir: Optional[Path] = Path(telemetry_dir) if telemetry_dir else None
@@ -92,6 +115,8 @@ class PipelineOverlayManager:
         self._affines: Dict[str, np.ndarray] = {}
         self._mono_kps: Dict[str, np.ndarray] = {}
         self._mono_confs: Dict[str, np.ndarray] = {}
+        self._kp2d_all: Dict[str, np.ndarray] = {}
+        self._reid_emb: Dict[str, np.ndarray] = {}
         self._dense_kps: Dict[str, np.ndarray] = {}
         self._dense_confs: Dict[str, np.ndarray] = {}
 
@@ -101,10 +126,14 @@ class PipelineOverlayManager:
         self._cache_lock = threading.Lock()
 
         # Pre-built color table for Format_Indexed8 (0: transparent, 1: neon emerald #00f5a0 with ~38% alpha)
-        self._mask_color_table: List[int] = [
-            QtGui.qRgba(0, 0, 0, 0),
-            QtGui.qRgba(0, 245, 160, 95),
-        ]
+        self._mask_color_table: List[int] = (
+            [
+                QtGui.qRgba(0, 0, 0, 0),
+                QtGui.qRgba(0, 245, 160, 95),
+            ]
+            if HAS_PYQT6
+            else [0, 1]
+        )
 
         # Background asynchronous mask prefetch queue and worker thread
         self._prefetch_queue: queue.Queue[Optional[Tuple[str, int]]] = queue.Queue(maxsize=64)
@@ -137,6 +166,12 @@ class PipelineOverlayManager:
             root.parent / '01_ingestion' / 'frame_index.parquet',
             root / '..' / '01_ingestion' / 'frame_index.parquet',
         ]
+        candidates_detections = [
+            root / '01_ingestion' / 'detections.parquet',
+            root / 'detections.parquet',
+            root.parent / '01_ingestion' / 'detections.parquet',
+            root / '..' / '01_ingestion' / 'detections.parquet',
+        ]
         candidates_zarr = [
             root / '01_ingestion' / 'masks_and_kp2d.zarr',
             root / 'masks_and_kp2d.zarr',
@@ -154,22 +189,25 @@ class PipelineOverlayManager:
         ]
 
         found_parquet = next((p for p in candidates_parquet if p.exists() and p.is_file()), None)
+        found_detections = next((p for p in candidates_detections if p.exists() and p.is_file()), None)
         found_zarr = next((p for p in candidates_zarr if p.exists()), None)
         found_dense = next((p for p in candidates_dense if p.exists()), None)
         found_telem = next((p for p in candidates_telemetry if p.exists() and p.is_dir()), None)
 
-        if found_parquet or found_zarr:
+        if found_parquet or found_detections or found_zarr:
             return cls(
-                parquet_path=found_parquet,
+                parquet_path=found_parquet or found_detections,
                 zarr_path=found_zarr,
                 dense_zarr_path=found_dense,
                 telemetry_dir=found_telem,
+                detections_parquet_path=found_detections,
             )
         return None
 
     def _load_all(self):
         """Load parquet index, initialize zarr handles, and load telemetry polylines."""
         self._load_parquet()
+        self._load_detections_parquet()
         self._open_zarr()
         self._load_telemetry_json()
 
@@ -195,6 +233,12 @@ class PipelineOverlayManager:
         try:
             tbl = pq.read_table(str(self.parquet_path))
             pydict = tbl.to_pydict()
+            # If parquet_path is actually detections.parquet, delegate to _load_detections_parquet
+            if 'is_target' in pydict and 'subj_present' not in pydict:
+                if self.detections_parquet_path is None:
+                    self.detections_parquet_path = self.parquet_path
+                return
+
             cam_ids = pydict.get('cam_id', [])
             frame_indices = pydict.get('frame_idx', [])
             t_mids = pydict.get('t_mid_sec', [])
@@ -235,6 +279,94 @@ class PipelineOverlayManager:
         except Exception as e:
             print(f'[PipelineOverlayManager] Error loading parquet {self.parquet_path}: {e}', flush=True)
 
+    def _load_detections_parquet(self):
+        """Load 01_ingestion/detections.parquet and attach per-frame detections and Pass B metrics."""
+        if not self.detections_parquet_path or not self.detections_parquet_path.exists() or not HAS_PYARROW:
+            return
+
+        try:
+            tbl = pq.read_table(str(self.detections_parquet_path))
+            pydict = tbl.to_pydict()
+            cam_ids = pydict.get('cam_id', [])
+            frame_indices = pydict.get('frame_idx', [])
+            t_mids = pydict.get('t_mid_sec', [])
+            det_ids = pydict.get('det_id', [])
+            track_ids = pydict.get('track_id', [])
+            bboxes = pydict.get('bbox_xyxy', [])
+            det_scores = pydict.get('det_score', [])
+            reid_sims = pydict.get('reid_sim_anchor', [])
+            reid_margins = pydict.get('reid_margin', [])
+            target_probs = pydict.get('target_prob', [])
+            is_targets = pydict.get('is_target', [])
+            assoc_states = pydict.get('assoc_state', [])
+            emb_rows = pydict.get('emb_row', [])
+
+            frames_by_cam: Dict[str, List[int]] = {}
+            cam_v_counts: Dict[str, int] = {}
+
+            for i in range(len(frame_indices)):
+                cam_str = self._normalize_cam_id(cam_ids[i])
+                f_idx = int(frame_indices[i])
+                key = (cam_str, f_idx)
+                bbox_raw = bboxes[i] if i < len(bboxes) else [0.0, 0.0, 0.0, 0.0]
+                bbox = tuple(float(x) for x in bbox_raw) if len(bbox_raw) == 4 else (0.0, 0.0, 0.0, 0.0)
+
+                det_record = {
+                    'det_id': int(det_ids[i]) if i < len(det_ids) else 0,
+                    'track_id': int(track_ids[i]) if i < len(track_ids) else -1,
+                    'bbox_xyxy': bbox,
+                    'det_score': float(det_scores[i]) if i < len(det_scores) else 0.0,
+                    'reid_sim_anchor': float(reid_sims[i]) if i < len(reid_sims) else 0.0,
+                    'reid_margin': float(reid_margins[i]) if i < len(reid_margins) else 0.0,
+                    'target_prob': float(target_probs[i]) if i < len(target_probs) else 0.0,
+                    'is_target': bool(is_targets[i]) if i < len(is_targets) else False,
+                    'assoc_state': int(assoc_states[i]) if i < len(assoc_states) else 0,
+                    'emb_row': int(emb_rows[i]) if i < len(emb_rows) else -1,
+                }
+
+                if key not in self._frame_data:
+                    v_idx = cam_v_counts.get(cam_str, 0)
+                    cam_v_counts[cam_str] = v_idx + 1
+                    self._frame_data[key] = FrameOverlayData(
+                        cam_id=cam_str,
+                        frame_idx=f_idx,
+                        t_mid_sec=float(t_mids[i]) if i < len(t_mids) else 0.0,
+                        subj_present=det_record['is_target'],
+                        reid_cosine_sim=det_record['reid_sim_anchor'],
+                        bbox_xyxy=bbox if det_record['is_target'] else (0.0, 0.0, 0.0, 0.0),
+                        v_idx=v_idx,
+                        track_id=det_record['track_id'] if det_record['is_target'] else -1,
+                        target_prob=det_record['target_prob'],
+                        reid_margin=det_record['reid_margin'],
+                        det_score=det_record['det_score'],
+                        assoc_state=det_record['assoc_state'],
+                        all_detections=[det_record],
+                    )
+                    if cam_str not in frames_by_cam:
+                        frames_by_cam[cam_str] = []
+                    frames_by_cam[cam_str].append(f_idx)
+                else:
+                    entry = self._frame_data[key]
+                    if entry.all_detections is None:
+                        entry.all_detections = []
+                    entry.all_detections.append(det_record)
+                    if det_record['is_target']:
+                        entry.subj_present = True
+                        entry.reid_cosine_sim = det_record['reid_sim_anchor']
+                        entry.track_id = det_record['track_id']
+                        entry.target_prob = det_record['target_prob']
+                        entry.reid_margin = det_record['reid_margin']
+                        entry.det_score = det_record['det_score']
+                        entry.assoc_state = det_record['assoc_state']
+                        if entry.bbox_xyxy is None or entry.bbox_xyxy == (0.0, 0.0, 0.0, 0.0):
+                            entry.bbox_xyxy = bbox
+
+            if not self._cam_frames and frames_by_cam:
+                for c, f_list in frames_by_cam.items():
+                    self._cam_frames[c] = np.array(sorted(set(f_list)), dtype=np.int64)
+        except Exception as e:
+            print(f'[PipelineOverlayManager] Error loading detections parquet {self.detections_parquet_path}: {e}', flush=True)
+
     def _open_zarr(self):
         """Open masks_and_kp2d.zarr and optional dense_observations.zarr in read-only mode and preload arrays."""
         if not HAS_ZARR:
@@ -255,6 +387,12 @@ class PipelineOverlayManager:
                     conf_mono_path = f'kp2d_mono_conf/cam_{cam_str}'
                     if conf_mono_path in self._zarr_root:
                         self._mono_confs[cam_str] = np.asarray(self._zarr_root[conf_mono_path], dtype=np.float32)
+                    kp_all_path = f'kp2d_all/cam_{cam_str}'
+                    if kp_all_path in self._zarr_root:
+                        self._kp2d_all[cam_str] = np.asarray(self._zarr_root[kp_all_path], dtype=np.float32)
+                    reid_emb_path = f'reid_emb/cam_{cam_str}'
+                    if reid_emb_path in self._zarr_root:
+                        self._reid_emb[cam_str] = np.asarray(self._zarr_root[reid_emb_path], dtype=np.float16)
             except Exception as e:
                 print(f'[PipelineOverlayManager] Error opening Zarr {self.zarr_path}: {e}', flush=True)
 
@@ -360,6 +498,15 @@ class PipelineOverlayManager:
                         entry.keypoint_confs = self._mono_confs[cam_str][entry.v_idx]
                 except Exception:
                     pass
+
+        if entry.keypoints_2d is None and cam_str in self._kp2d_all and entry.all_detections:
+            kp_all_arr = self._kp2d_all[cam_str]
+            for det_rec in entry.all_detections:
+                if det_rec.get('is_target') and 0 <= int(det_rec.get('emb_row', -1)) < len(kp_all_arr):
+                    kp_row = kp_all_arr[int(det_rec['emb_row'])]
+                    entry.keypoints_2d = kp_row[:, :2]
+                    entry.keypoint_confs = kp_row[:, 2]
+                    break
 
         return entry
 

@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None):
         '--base-path',
         '-p',
         type=str,
-        required=True,
+        default=None,
         help='Path to multimodal recording session directory (containing HDF5 and MKV files)',
     )
     parser.add_argument(
@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None):
     font = QtGui.QFont('Segoe UI', 10)
     app.setFont(font)
 
-    session_path = args.base_path if os.path.isdir(args.base_path) else None
+    session_path = args.base_path if args.base_path is not None and os.path.isdir(args.base_path) else None
     window = PysiovizMainWindow(
         session_path=session_path,
         pipeline_dir=args.pipeline_dir,
