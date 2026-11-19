@@ -591,11 +591,16 @@ class AspectRatioContainer(QtWidgets.QWidget):
         h = self.height()
         if w <= 0 or h <= 0:
             return
+        top_bar = getattr(self.child, 'top_bar', None)
+        extra_h = top_bar.sizeHint().height() if top_bar is not None and top_bar.isVisible() else 0
+        avail_h = max(1, h - extra_h)
+
         target_w = w
-        target_h = int(w / self.aspect_ratio)
-        if target_h > h:
-            target_h = h
-            target_w = int(h * self.aspect_ratio)
+        video_h = int(w / self.aspect_ratio)
+        if video_h > avail_h:
+            video_h = avail_h
+            target_w = int(avail_h * self.aspect_ratio)
+        target_h = min(h, video_h + extra_h)
         x = (w - target_w) // 2
         y = (h - target_h) // 2
         self.child.setGeometry(x, y, max(1, target_w), max(1, target_h))
@@ -652,19 +657,20 @@ class CameraViewportWidget(QtWidgets.QFrame):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Video Frame Canvas with Live Overlay Rendering
-        self.canvas = VideoCanvasWidget(self)
-        layout.addWidget(self.canvas)
+        # Top Header Bar (outside video canvas so badges never occlude video content)
+        self.top_bar = QtWidgets.QWidget(self)
+        self.top_bar.setStyleSheet('background-color: #12131c; border-bottom: 1px solid #282a36;')
+        top_layout = QtWidgets.QHBoxLayout(self.top_bar)
+        top_layout.setContentsMargins(6, 3, 6, 3)
+        top_layout.setSpacing(6)
 
-        # Translucent Header Overlay
-        self.header_badge = QtWidgets.QWidget(self)
-        self.header_badge.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.header_badge = QtWidgets.QWidget(self.top_bar)
         h_layout = QtWidgets.QHBoxLayout(self.header_badge)
         h_layout.setContentsMargins(6, 2, 6, 2)
         h_layout.setSpacing(6)
 
         self.title_label = QtWidgets.QLabel(f'CAM: {self.label_name}')
-        self.title_label.setStyleSheet('font-size: 10px; font-weight: 700; color: #38bdf8; background: transparent;')
+        self.title_label.setStyleSheet('font-size: 10px; font-weight: 700; color: #38bdf8; background: transparent; border: none;')
         h_layout.addWidget(self.title_label)
 
         self.status_badge = QtWidgets.QLabel('SYNC')
@@ -680,10 +686,11 @@ class CameraViewportWidget(QtWidgets.QFrame):
             border: 1px solid rgba(56, 189, 248, 0.35);
             border-radius: 4px;
         """)
+        top_layout.addWidget(self.header_badge)
+        top_layout.addStretch(1)
 
-        # Translucent Target Badge Overlay (Top-Right Corner)
-        self.target_badge = QtWidgets.QLabel('TARGET', self)
-        self.target_badge.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        # Target Badge (Top-Right of Header Bar)
+        self.target_badge = QtWidgets.QLabel('TARGET', self.top_bar)
         self.target_badge.setStyleSheet("""
             background-color: rgba(18, 19, 28, 0.85);
             color: #00f5d4;
@@ -695,6 +702,13 @@ class CameraViewportWidget(QtWidgets.QFrame):
             font-family: Consolas, monospace;
         """)
         self.target_badge.hide()
+        top_layout.addWidget(self.target_badge)
+
+        layout.addWidget(self.top_bar)
+
+        # Video Frame Canvas with Live Overlay Rendering
+        self.canvas = VideoCanvasWidget(self)
+        layout.addWidget(self.canvas, stretch=1)
 
         # Translucent Footer Overlay for Time and Frame
         self.footer_label = QtWidgets.QLabel('ToA: -- | Frame: --', self)
@@ -711,13 +725,6 @@ class CameraViewportWidget(QtWidgets.QFrame):
 
     def resizeEvent(self, event: QtGui.QResizeEvent):
         super().resizeEvent(event)
-        self.header_badge.adjustSize()
-        self.header_badge.move(6, 6)
-
-        self.target_badge.adjustSize()
-        tb_x = max(6, self.width() - self.target_badge.width() - 6)
-        self.target_badge.move(tb_x, 6)
-
         self.footer_label.adjustSize()
         self.footer_label.move(6, max(6, self.height() - self.footer_label.height() - 6))
 
@@ -736,7 +743,7 @@ class CameraViewportWidget(QtWidgets.QFrame):
         self.canvas.set_pixmap(self._current_pixmap)
         self.canvas.set_overlay(overlay_data=overlay_data, mask_info=mask_info)
 
-        # Update target badge status in top-right corner without reparsing stylesheets every frame
+        # Update target badge status in top bar without reparsing stylesheets every frame
         if overlay_data is not None:
             is_present = overlay_data.subj_present
             sim = overlay_data.reid_cosine_sim
@@ -745,8 +752,6 @@ class CameraViewportWidget(QtWidgets.QFrame):
                 self._last_badge_text = badge_text
                 self.target_badge.setText(badge_text)
                 self.target_badge.adjustSize()
-                tb_x = max(6, self.width() - self.target_badge.width() - 6)
-                self.target_badge.move(tb_x, 6)
 
             if is_present != self._target_present_state:
                 self._target_present_state = is_present

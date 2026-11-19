@@ -11,6 +11,7 @@ os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
 
 from pysioviz.qt.playback_engine import PlaybackEngine
+from pysioviz.qt.widgets.egocentric_video_dock import EgocentricVideoDock
 from pysioviz.qt.widgets.video_grid_dock import CameraViewportWidget, VideoCanvasWidget, VideoGridDock
 
 
@@ -42,6 +43,9 @@ class TestVideoGridAOI(unittest.TestCase):
 
         dock.show()
         self.app.processEvents()
+        for vp in viewports:
+            self.assertGreaterEqual(vp.canvas.y(), vp.top_bar.height())
+            self.assertFalse(vp.top_bar.geometry().intersects(vp.canvas.geometry()))
         return dock, viewports
 
     def _video_to_canvas_point(self, canvas: VideoCanvasWidget, vx: float, vy: float) -> QtCore.QPoint:
@@ -153,7 +157,7 @@ class TestVideoGridAOI(unittest.TestCase):
 
             dock.add_aoi_btn.click()
             self.assertEqual(dock.added_aoi_count, 1)
-            self.assertEqual(dock.aoi_count_label.text(), 'Added: 1')
+            self.assertEqual(dock.aoi_count_label.text(), 'Added: 1 (1/1)')
             self.assertTrue(dock.export_aoi_btn.isEnabled())
 
             # Timestep 2: advance frames and adjust boxes
@@ -165,7 +169,7 @@ class TestVideoGridAOI(unittest.TestCase):
 
             dock.add_aoi_btn.click()
             self.assertEqual(dock.added_aoi_count, 2)
-            self.assertEqual(dock.aoi_count_label.text(), 'Added: 2')
+            self.assertEqual(dock.aoi_count_label.text(), 'Added: 2 (2/2)')
 
             # Verify numpy staging buffers
             for idx, vp in enumerate(viewports):
@@ -204,6 +208,199 @@ class TestVideoGridAOI(unittest.TestCase):
             self.app.processEvents()
             self.assertFalse(dock._roi_active)
             self.assertEqual(dock.added_aoi_count, 2)
+        finally:
+            dock.close()
+
+    def test_load_extend_and_prev_next_navigation(self):
+        dock, viewports = self._make_grid_with_4_cameras()
+        try:
+            dock.playback_engine.set_range(0.0, 100.0, 10.0)
+            # Attach lightweight stub workers with `toas` arrays so frame_id -> toa_s resolves
+            class _StubWorker:
+                def __init__(self, toas: np.ndarray):
+                    self.toas = toas
+
+                def get_frame_for_toa(self, toa_s: float) -> int:
+                    return int(np.argmin(np.abs(self.toas - toa_s)))
+
+                def request_frame(self, frame_id: int, toa_s: float):
+                    pass
+
+                def stop(self):
+                    pass
+
+            toas = np.linspace(0.0, 100.0, 1001, dtype=np.float64)  # 0.1s per frame
+            for vp in viewports:
+                dock._workers[vp.camera_id] = _StubWorker(toas)
+
+            img = QtGui.QImage(640, 360, QtGui.QImage.Format.Format_RGB888)
+            img.fill(QtGui.QColor(20, 20, 28))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                zarr_path = Path(tmpdir) / 'existing_aoi.zarr'
+
+                # Create and export an initial 2-entry Zarr collection (at frames 100 -> 10.0s, 250 -> 25.0s)
+                dock.set_roi_active(True)
+                for idx, vp in enumerate(viewports):
+                    vp.set_frame(frame_id=100, toa_s=10.0, image=img)
+                    vp.canvas.set_roi_bbox((100.0 + idx * 10, 100.0, 400.0, 500.0))
+                dock.add_aoi_btn.click()
+
+                dock.playback_engine.set_time(25.0)
+                for idx, vp in enumerate(viewports):
+                    vp.set_frame(frame_id=250, toa_s=25.0, image=img)
+                    vp.canvas.set_roi_bbox((200.0 + idx * 10, 150.0, 600.0, 650.0))
+                dock.add_aoi_btn.click()
+
+                dock.export_aoi_zarr(zarr_path)
+                dock.clear_aoi_btn.click()
+                self.assertEqual(dock.added_aoi_count, 0)
+                self.assertFalse(dock.prev_aoi_btn.isEnabled())
+                self.assertFalse(dock.next_aoi_btn.isEnabled())
+
+                # Load existing .zarr collection into a fresh state
+                emitted_times: list[float] = []
+                dock.playback_engine.time_changed.connect(emitted_times.append)
+
+                n_loaded = dock.load_aoi_zarr(zarr_path)
+                self.assertEqual(n_loaded, 2)
+                self.assertEqual(dock.added_aoi_count, 2)
+                self.assertEqual(dock._current_aoi_idx, 0)
+                self.assertAlmostEqual(dock.playback_engine.current_toa_s, 10.0, places=4)
+                self.assertFalse(dock.prev_aoi_btn.isEnabled())
+                self.assertTrue(dock.next_aoi_btn.isEnabled())
+
+                # Extend with a 3rd entry at t=40.0s (frame 400)
+                dock.playback_engine.set_time(40.0)
+                for idx, vp in enumerate(viewports):
+                    vp.set_frame(frame_id=400, toa_s=40.0, image=img)
+                    vp.canvas.set_roi_bbox((300.0 + idx * 10, 200.0, 750.0, 800.0))
+                dock.add_aoi_btn.click()
+                self.assertEqual(dock.added_aoi_count, 3)
+                self.assertEqual(dock._current_aoi_idx, 2)
+                self.assertTrue(dock.prev_aoi_btn.isEnabled())
+                self.assertFalse(dock.next_aoi_btn.isEnabled())
+
+                # Navigate Previous -> index 1 (t=25.0s)
+                dock.prev_aoi_btn.click()
+                self.assertEqual(dock._current_aoi_idx, 1)
+                self.assertAlmostEqual(dock.playback_engine.current_toa_s, 25.0, places=4)
+                self.assertAlmostEqual(viewports[0].canvas.get_roi_bbox()[0], 200.0, places=2)
+                self.assertTrue(dock.prev_aoi_btn.isEnabled())
+                self.assertTrue(dock.next_aoi_btn.isEnabled())
+
+                # Navigate Previous -> index 0 (t=10.0s)
+                dock.prev_aoi_btn.click()
+                self.assertEqual(dock._current_aoi_idx, 0)
+                self.assertAlmostEqual(dock.playback_engine.current_toa_s, 10.0, places=4)
+                self.assertAlmostEqual(viewports[0].canvas.get_roi_bbox()[0], 100.0, places=2)
+                self.assertFalse(dock.prev_aoi_btn.isEnabled())
+
+                # Navigate Next -> index 1 (t=25.0s), Next -> index 2 (t=40.0s)
+                dock.next_aoi_btn.click()
+                self.assertEqual(dock._current_aoi_idx, 1)
+                self.assertAlmostEqual(dock.playback_engine.current_toa_s, 25.0, places=4)
+                dock.next_aoi_btn.click()
+                self.assertEqual(dock._current_aoi_idx, 2)
+                self.assertAlmostEqual(dock.playback_engine.current_toa_s, 40.0, places=4)
+                self.assertAlmostEqual(viewports[0].canvas.get_roi_bbox()[0], 300.0, places=2)
+                self.assertIn(25.0, emitted_times)
+                self.assertIn(10.0, emitted_times)
+        finally:
+            dock.close()
+
+    def test_sticky_trash_icon_marks_invalid_absent(self):
+        dock, viewports = self._make_grid_with_4_cameras()
+        try:
+            dock.set_roi_active(True)
+            canvas0 = viewports[0].canvas
+
+            # Trash icon moves along with the top-right outer corner when resizing
+            canvas0.set_roi_bbox((100.0, 150.0, 500.0, 600.0))
+            trash_rect_before = canvas0._get_roi_trash_rect()
+            self.assertIsNotNone(trash_rect_before)
+
+            canvas0.set_roi_bbox((100.0, 250.0, 900.0, 600.0))
+            trash_rect_after = canvas0._get_roi_trash_rect()
+            self.assertIsNotNone(trash_rect_after)
+            self.assertGreater(trash_rect_after.center().x(), trash_rect_before.center().x())
+            self.assertGreater(trash_rect_after.center().y(), trash_rect_before.center().y())
+
+            # Click trash icon on view 0 before Add -> removes only view 0's bbox
+            click_pt = trash_rect_after.center().toPoint()
+            QtTest.QTest.mouseClick(canvas0, QtCore.Qt.MouseButton.LeftButton, pos=click_pt)
+            self.app.processEvents()
+
+            self.assertFalse(canvas0.is_roi_visible())
+            self.assertIsNone(canvas0.get_roi_bbox())
+            for vp in viewports[1:]:
+                self.assertTrue(vp.canvas.is_roi_visible())
+                self.assertIsNotNone(vp.canvas.get_roi_bbox())
+
+            # Add entry -> view 0 marked invalid/absent, views 1..3 valid
+            dock.add_aoi_btn.click()
+            self.assertEqual(dock.added_aoi_count, 1)
+            cam0 = viewports[0].camera_id
+            self.assertFalse(dock._valid_buffers[cam0][0])
+            self.assertEqual(dock._frame_idx_buffers[cam0][0], -1)
+            self.assertTrue(np.all(np.isnan(dock._bbox_buffers[cam0][0])))
+            for vp in viewports[1:]:
+                self.assertTrue(dock._valid_buffers[vp.camera_id][0])
+                self.assertGreaterEqual(dock._frame_idx_buffers[vp.camera_id][0], 0)
+
+            # Add a second entry where all 4 are valid, then jump to it and trash view 2 while editing
+            dock.set_roi_active(True)
+            dock.add_aoi_btn.click()
+            self.assertEqual(dock.added_aoi_count, 2)
+
+            dock.jump_to_aoi(1)
+            self.assertTrue(viewports[2].canvas.is_roi_visible())
+            trash_rect_v2 = viewports[2].canvas._get_roi_trash_rect()
+            self.assertIsNotNone(trash_rect_v2)
+            QtTest.QTest.mouseClick(
+                viewports[2].canvas,
+                QtCore.Qt.MouseButton.LeftButton,
+                pos=trash_rect_v2.center().toPoint(),
+            )
+            self.app.processEvents()
+
+            cam2 = viewports[2].camera_id
+            self.assertFalse(viewports[2].canvas.is_roi_visible())
+            self.assertFalse(dock._valid_buffers[cam2][1])
+            self.assertEqual(dock._frame_idx_buffers[cam2][1], -1)
+            self.assertTrue(np.all(np.isnan(dock._bbox_buffers[cam2][1])))
+            self.assertTrue(dock._valid_buffers[cam0][1])
+
+            # Export and reload -> valid masks and NaN/absent rows preserved
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out_path = Path(tmpdir) / 'partial_aoi.zarr'
+                dock.export_aoi_zarr(out_path)
+                root = zarr.open_group(store=str(out_path), mode='r')
+                np.testing.assert_array_equal(root['valid'][f'cam_{cam0}'][:], [False, True])
+                np.testing.assert_array_equal(root['valid'][f'cam_{cam2}'][:], [True, False])
+
+                dock.clear_aoi_btn.click()
+                dock.load_aoi_zarr(out_path)
+                self.assertEqual(dock.added_aoi_count, 2)
+                # At index 0, cam0 is absent and cam1..3 are visible
+                self.assertFalse(viewports[0].canvas.is_roi_visible())
+                self.assertTrue(viewports[1].canvas.is_roi_visible())
+                # Jump to index 1 -> cam0 visible, cam2 hidden
+                dock.next_aoi_btn.click()
+                self.assertTrue(viewports[0].canvas.is_roi_visible())
+                self.assertFalse(viewports[2].canvas.is_roi_visible())
+        finally:
+            dock.close()
+
+    def test_egocentric_top_bar_outside_video(self):
+        engine = PlaybackEngine()
+        dock = EgocentricVideoDock(engine)
+        try:
+            dock.resize(400, 320)
+            dock.show()
+            self.app.processEvents()
+            self.assertGreaterEqual(dock.ego_canvas.y(), dock.top_bar.height())
+            self.assertFalse(dock.top_bar.geometry().intersects(dock.ego_canvas.geometry()))
         finally:
             dock.close()
 

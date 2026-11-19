@@ -63,18 +63,20 @@ class EgocentricVideoDock(QtWidgets.QDockWidget):
         card_layout.setContentsMargins(0, 0, 0, 0)
         card_layout.setSpacing(0)
 
-        # Video canvas
-        self.ego_canvas = VideoCanvasWidget(self)
-        card_layout.addWidget(self.ego_canvas)
+        # Top Header Bar (outside video canvas so badge never occludes video content)
+        self.top_bar = QtWidgets.QWidget(self.frame_card)
+        self.top_bar.setStyleSheet('background-color: #12131c; border: none; border-bottom: 1px solid #282a36;')
+        top_layout = QtWidgets.QHBoxLayout(self.top_bar)
+        top_layout.setContentsMargins(6, 3, 6, 3)
+        top_layout.setSpacing(6)
 
-        # Translucent Header Overlay
-        self.header_badge = QtWidgets.QWidget(self.frame_card)
+        self.header_badge = QtWidgets.QWidget(self.top_bar)
         h_layout = QtWidgets.QHBoxLayout(self.header_badge)
         h_layout.setContentsMargins(6, 2, 6, 2)
         h_layout.setSpacing(6)
 
         title = QtWidgets.QLabel('FIRST-PERSON FEED')
-        title.setStyleSheet('font-size: 10px; font-weight: 700; color: #a855f7; background: transparent;')
+        title.setStyleSheet('font-size: 10px; font-weight: 700; color: #a855f7; background: transparent; border: none;')
         h_layout.addWidget(title)
 
         status = QtWidgets.QLabel('GLASSES')
@@ -89,6 +91,15 @@ class EgocentricVideoDock(QtWidgets.QDockWidget):
             border: 1px solid rgba(168, 85, 247, 0.35);
             border-radius: 4px;
         """)
+        top_layout.addWidget(self.header_badge)
+        top_layout.addStretch(1)
+
+        self.frame_card.top_bar = self.top_bar
+        card_layout.addWidget(self.top_bar)
+
+        # Video canvas
+        self.ego_canvas = VideoCanvasWidget(self.frame_card)
+        card_layout.addWidget(self.ego_canvas, stretch=1)
 
         # Translucent Footer Overlay for Time and Frame
         self.ego_footer = QtWidgets.QLabel('ToA: -- | Frame: --', self.frame_card)
@@ -110,8 +121,6 @@ class EgocentricVideoDock(QtWidgets.QDockWidget):
 
     def resizeEvent(self, event: QtGui.QResizeEvent):
         super().resizeEvent(event)
-        self.header_badge.adjustSize()
-        self.header_badge.move(6, 6)
         self.ego_footer.adjustSize()
         self.ego_footer.move(6, max(6, self.frame_card.height() - self.ego_footer.height() - 6))
 
