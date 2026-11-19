@@ -50,6 +50,7 @@ class VideoCanvasWidget(QtWidgets.QWidget):
 
     double_clicked = QtCore.pyqtSignal()
     roi_changed = QtCore.pyqtSignal(tuple)
+    roi_trashed = QtCore.pyqtSignal()
 
     # Pre-allocated drawing primitives for sub-millisecond paintEvent execution
     _BOX_WASH_COLOR = QtGui.QColor(56, 189, 248, 22)
@@ -74,6 +75,16 @@ class VideoCanvasWidget(QtWidgets.QWidget):
     _ROI_EDGE_MARGIN_PX = 8.0
     _ROI_MIN_SIZE_PX = 10.0
 
+    # Sticky trash button primitives
+    _ROI_TRASH_SIZE_PX = 20.0
+    _ROI_TRASH_GAP_PX = 4.0
+    _ROI_TRASH_BG_BRUSH = QtGui.QBrush(QtGui.QColor(24, 24, 36, 225))
+    _ROI_TRASH_HOVER_BG_BRUSH = QtGui.QBrush(QtGui.QColor(153, 27, 27, 235))
+    _ROI_TRASH_BORDER_PEN = QtGui.QPen(QtGui.QColor('#f472b6'), 1.2)
+    _ROI_TRASH_HOVER_BORDER_PEN = QtGui.QPen(QtGui.QColor('#f87171'), 1.4)
+    _ROI_TRASH_ICON_PEN = QtGui.QPen(QtGui.QColor('#fbcfe8'), 1.5, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin)
+    _ROI_TRASH_HOVER_ICON_PEN = QtGui.QPen(QtGui.QColor('#ffffff'), 1.6, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin)
+
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
         super().__init__(parent)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
@@ -92,6 +103,7 @@ class VideoCanvasWidget(QtWidgets.QWidget):
         # Interactive pink AOI bounding box state (stored in original video pixel coordinates xyxy)
         self._roi_visible: bool = False
         self._roi_bbox: Optional[Tuple[float, float, float, float]] = None
+        self._roi_trash_hovered: bool = False
         self._drag_mode: Optional[str] = None
         self._drag_start_video_pos: Optional[Tuple[float, float]] = None
         self._drag_orig_bbox: Optional[Tuple[float, float, float, float]] = None
@@ -206,6 +218,7 @@ class VideoCanvasWidget(QtWidgets.QWidget):
     def set_roi_visible(self, visible: bool):
         """Show or hide the interactive pink AOI bounding box."""
         self._roi_visible = bool(visible)
+        self._roi_trash_hovered = False
         self._drag_mode = None
         self._drag_start_video_pos = None
         self._drag_orig_bbox = None
@@ -216,6 +229,30 @@ class VideoCanvasWidget(QtWidgets.QWidget):
             self._roi_bbox = None
             self.unsetCursor()
         self.update()
+
+    def _get_roi_trash_rect(self) -> Optional[QtCore.QRectF]:
+        """Return the sticky trash button rect in the top-right outer corner of the ROI box."""
+        if not self._roi_visible or self._roi_bbox is None:
+            return None
+        transform = self._get_image_transform()
+        if transform is None:
+            return None
+
+        x, y, _, _, _, _, sx, sy = transform
+        _, vy1, vx2, _ = self._roi_bbox
+        rx2 = x + vx2 * sx
+        ry1 = y + vy1 * sy
+
+        size = self._ROI_TRASH_SIZE_PX
+        gap = self._ROI_TRASH_GAP_PX
+        btn_x = rx2 + gap
+        btn_y = ry1 - size - gap
+
+        max_x = max(2.0, float(self.width()) - size - 2.0)
+        max_y = max(2.0, float(self.height()) - size - 2.0)
+        btn_x = max(2.0, min(btn_x, max_x))
+        btn_y = max(2.0, min(btn_y, max_y))
+        return QtCore.QRectF(btn_x, btn_y, size, size)
 
     def is_roi_visible(self) -> bool:
         return self._roi_visible
@@ -312,6 +349,13 @@ class VideoCanvasWidget(QtWidgets.QWidget):
 
     def mousePressEvent(self, event: QtGui.QMouseEvent):
         if event.button() == QtCore.Qt.MouseButton.LeftButton and self._roi_visible and self._roi_bbox is not None:
+            trash_rect = self._get_roi_trash_rect()
+            if trash_rect is not None and trash_rect.contains(event.position()):
+                self.set_roi_visible(False)
+                self.roi_trashed.emit()
+                event.accept()
+                return
+
             hit = self._hit_test_roi(event.position())
             if hit is not None:
                 vpos = self._canvas_to_video(event.position())
@@ -367,11 +411,19 @@ class VideoCanvasWidget(QtWidgets.QWidget):
                 return
 
         if self._roi_visible and self._roi_bbox is not None:
-            hit = self._hit_test_roi(event.position())
-            if hit is not None:
-                self.setCursor(self._cursor_for_hit(hit))
+            trash_rect = self._get_roi_trash_rect()
+            is_trash_hover = bool(trash_rect is not None and trash_rect.contains(event.position()))
+            if is_trash_hover != self._roi_trash_hovered:
+                self._roi_trash_hovered = is_trash_hover
+                self.update()
+            if is_trash_hover:
+                self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             else:
-                self.unsetCursor()
+                hit = self._hit_test_roi(event.position())
+                if hit is not None:
+                    self.setCursor(self._cursor_for_hit(hit))
+                else:
+                    self.unsetCursor()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent):
@@ -392,6 +444,9 @@ class VideoCanvasWidget(QtWidgets.QWidget):
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event: QtCore.QEvent):
+        if self._roi_trash_hovered:
+            self._roi_trash_hovered = False
+            self.update()
         if self._drag_mode is None:
             self.unsetCursor()
         super().leaveEvent(event)
@@ -563,6 +618,30 @@ class VideoCanvasWidget(QtWidgets.QWidget):
             painter.setBrush(self._ROI_HANDLE_FILL_BRUSH)
             for hx, hy in handle_pts:
                 painter.drawRect(QtCore.QRectF(hx - half_h, hy - half_h, half_h * 2.0, half_h * 2.0))
+
+            # Sticky trash icon button in the top-right outer corner
+            trash_rect = self._get_roi_trash_rect()
+            if trash_rect is not None:
+                bg_brush = self._ROI_TRASH_HOVER_BG_BRUSH if self._roi_trash_hovered else self._ROI_TRASH_BG_BRUSH
+                border_pen = self._ROI_TRASH_HOVER_BORDER_PEN if self._roi_trash_hovered else self._ROI_TRASH_BORDER_PEN
+                icon_pen = self._ROI_TRASH_HOVER_ICON_PEN if self._roi_trash_hovered else self._ROI_TRASH_ICON_PEN
+
+                painter.setPen(border_pen)
+                painter.setBrush(bg_brush)
+                painter.drawRoundedRect(trash_rect, 4.0, 4.0)
+
+                cx = trash_rect.center().x()
+                cy = trash_rect.center().y()
+                painter.setPen(icon_pen)
+                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                # Lid handle + lid bar
+                painter.drawLine(QtCore.QLineF(cx - 2.2, cy - 5.2, cx + 2.2, cy - 5.2))
+                painter.drawLine(QtCore.QLineF(cx - 5.0, cy - 3.4, cx + 5.0, cy - 3.4))
+                # Bin body
+                painter.drawRect(QtCore.QRectF(cx - 3.6, cy - 3.4, 7.2, 8.2))
+                # Inner vertical slats
+                painter.drawLine(QtCore.QLineF(cx - 1.3, cy - 1.2, cx - 1.3, cy + 3.0))
+                painter.drawLine(QtCore.QLineF(cx + 1.3, cy - 1.2, cx + 1.3, cy + 3.0))
 
 
 class AspectRatioContainer(QtWidgets.QWidget):
@@ -803,6 +882,11 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self._roi_active: bool = False
         self._bbox_buffers: Dict[str, np.ndarray] = {}
         self._frame_idx_buffers: Dict[str, np.ndarray] = {}
+        self._valid_buffers: Dict[str, np.ndarray] = {}
+        self._toa_buffers: np.ndarray = np.empty((0,), dtype=np.float64)
+        self._current_aoi_idx: Optional[int] = None
+        self._editing_aoi_idx: Optional[int] = None
+        self._syncing_aoi_jump: bool = False
 
         container = QtWidgets.QWidget()
         container.setStyleSheet('background-color: #0f1016;')
@@ -868,16 +952,31 @@ class VideoGridDock(QtWidgets.QDockWidget):
 
         layout.addStretch(1)
 
+        self.prev_aoi_btn = QtWidgets.QPushButton('Previous')
+        self.prev_aoi_btn.setToolTip('Jump to previous AOI bounding box and sync timeline')
+        self.prev_aoi_btn.clicked.connect(self.prev_aoi)
+        layout.addWidget(self.prev_aoi_btn)
+
         self.aoi_count_label = QtWidgets.QLabel('Added: 0')
         self.aoi_count_label.setStyleSheet(
             'color: #f1f5f9; font-weight: 700; font-family: Consolas, monospace; border: none; background: transparent;'
         )
         layout.addWidget(self.aoi_count_label)
 
+        self.next_aoi_btn = QtWidgets.QPushButton('Next')
+        self.next_aoi_btn.setToolTip('Jump to next AOI bounding box and sync timeline')
+        self.next_aoi_btn.clicked.connect(self.next_aoi)
+        layout.addWidget(self.next_aoi_btn)
+
         self.add_aoi_btn = QtWidgets.QPushButton('Add')
         self.add_aoi_btn.setToolTip('Append current 4-view pink bounding boxes and frame IDs to staging buffers')
         self.add_aoi_btn.clicked.connect(self.add_current_aoi)
         layout.addWidget(self.add_aoi_btn)
+
+        self.load_aoi_btn = QtWidgets.QPushButton('Load')
+        self.load_aoi_btn.setToolTip('Load an existing .zarr AOI collection to inspect or extend with new adds')
+        self.load_aoi_btn.clicked.connect(self._on_load_aoi_clicked)
+        layout.addWidget(self.load_aoi_btn)
 
         self.export_aoi_btn = QtWidgets.QPushButton('Export')
         self.export_aoi_btn.setToolTip('Export staged bounding boxes and frame IDs to a single .zarr (v3) store')
@@ -906,10 +1005,19 @@ class VideoGridDock(QtWidgets.QDockWidget):
     def _update_aoi_controls(self):
         count = self.added_aoi_count
         has_cameras = len(self._camera_order) > 0
-        self.aoi_count_label.setText(f'Added: {count}')
-        self.add_aoi_btn.setEnabled(self._roi_active and has_cameras)
+        any_roi_visible = self._roi_active and any(
+            vp.canvas.is_roi_visible() for vp in self._viewports.values()
+        )
+        if count > 0 and self._current_aoi_idx is not None:
+            self.aoi_count_label.setText(f'Added: {count} ({self._current_aoi_idx + 1}/{count})')
+        else:
+            self.aoi_count_label.setText(f'Added: {count}')
+
+        self.add_aoi_btn.setEnabled(any_roi_visible and has_cameras)
         self.export_aoi_btn.setEnabled(count > 0)
         self.clear_aoi_btn.setEnabled(count > 0)
+        self.prev_aoi_btn.setEnabled(count > 0 and (self._current_aoi_idx is None or self._current_aoi_idx > 0))
+        self.next_aoi_btn.setEnabled(count > 0 and (self._current_aoi_idx is None or self._current_aoi_idx < count - 1))
 
         if self._roi_active:
             self.aoi_status_label.setText('AOI Box: Active (drag edges to crop, drag box to move, double-click to hide)')
@@ -925,12 +1033,23 @@ class VideoGridDock(QtWidgets.QDockWidget):
     def set_roi_active(self, active: bool):
         """Show or hide synchronized pink AOI bounding boxes across all camera views."""
         self._roi_active = bool(active)
+        if not self._roi_active:
+            self._editing_aoi_idx = None
         for viewport in self._viewports.values():
             viewport.canvas.set_roi_visible(self._roi_active)
         self._update_aoi_controls()
 
     def _on_canvas_double_clicked(self):
         self.set_roi_active(not self._roi_active)
+
+    def _on_canvas_roi_trashed(self, cam_id: str):
+        """Handle trash icon click on one camera: keep other views and mark row absent if editing."""
+        if self._editing_aoi_idx is not None and 0 <= self._editing_aoi_idx < self.added_aoi_count:
+            idx = self._editing_aoi_idx
+            self._bbox_buffers[cam_id][idx] = np.array([np.nan, np.nan, np.nan, np.nan], dtype=np.float32)
+            self._frame_idx_buffers[cam_id][idx] = np.int64(-1)
+            self._valid_buffers[cam_id][idx] = False
+        self._update_aoi_controls()
 
     def _register_viewport(
         self,
@@ -948,8 +1067,11 @@ class VideoGridDock(QtWidgets.QDockWidget):
             self._bbox_buffers[camera_id] = np.empty((0, 4), dtype=np.float32)
         if camera_id not in self._frame_idx_buffers:
             self._frame_idx_buffers[camera_id] = np.empty((0,), dtype=np.int64)
+        if camera_id not in self._valid_buffers:
+            self._valid_buffers[camera_id] = np.empty((0,), dtype=bool)
 
         viewport.canvas.double_clicked.connect(self._on_canvas_double_clicked)
+        viewport.canvas.roi_trashed.connect(lambda cid=camera_id: self._on_canvas_roi_trashed(cid))
         if self._roi_active:
             viewport.canvas.set_roi_visible(True)
 
@@ -963,24 +1085,34 @@ class VideoGridDock(QtWidgets.QDockWidget):
         """Append each camera's current pink bounding box and frame index to its numpy staging buffer."""
         if not self._roi_active or not self._camera_order:
             return self.added_aoi_count
+        if not any(vp.canvas.is_roi_visible() for vp in self._viewports.values()):
+            return self.added_aoi_count
 
-        current_toa_s = self.playback_engine.current_toa_s
+        current_toa_s = float(self.playback_engine.current_toa_s)
         for cam_id in self._camera_order:
             viewport = self._viewports[cam_id]
             bbox = viewport.canvas.get_roi_bbox()
             if bbox is None:
-                bbox = viewport.canvas._default_roi_bbox()
+                bbox_row = np.array([[np.nan, np.nan, np.nan, np.nan]], dtype=np.float32)
+                frame_val = np.int64(-1)
+                valid_val = False
+            else:
+                frame_id = viewport.current_frame_id
+                if frame_id is None and cam_id in self._workers:
+                    frame_id = self._workers[cam_id].get_frame_for_toa(current_toa_s)
+                if frame_id is None:
+                    frame_id = 0
+                bbox_row = np.array([bbox], dtype=np.float32)
+                frame_val = np.int64(frame_id)
+                valid_val = True
 
-            frame_id = viewport.current_frame_id
-            if frame_id is None and cam_id in self._workers:
-                frame_id = self._workers[cam_id].get_frame_for_toa(current_toa_s)
-            if frame_id is None:
-                frame_id = 0
-
-            bbox_row = np.array([bbox], dtype=np.float32)
             self._bbox_buffers[cam_id] = np.vstack([self._bbox_buffers[cam_id], bbox_row])
-            self._frame_idx_buffers[cam_id] = np.append(self._frame_idx_buffers[cam_id], np.int64(frame_id))
+            self._frame_idx_buffers[cam_id] = np.append(self._frame_idx_buffers[cam_id], frame_val)
+            self._valid_buffers[cam_id] = np.append(self._valid_buffers[cam_id], valid_val)
 
+        self._toa_buffers = np.append(self._toa_buffers, np.float64(current_toa_s))
+        self._current_aoi_idx = self.added_aoi_count - 1
+        self._editing_aoi_idx = None
         self._update_aoi_controls()
         return self.added_aoi_count
 
@@ -989,7 +1121,198 @@ class VideoGridDock(QtWidgets.QDockWidget):
         for cam_id in self._camera_order:
             self._bbox_buffers[cam_id] = np.empty((0, 4), dtype=np.float32)
             self._frame_idx_buffers[cam_id] = np.empty((0,), dtype=np.int64)
+            self._valid_buffers[cam_id] = np.empty((0,), dtype=bool)
+        self._toa_buffers = np.empty((0,), dtype=np.float64)
+        self._current_aoi_idx = None
+        self._editing_aoi_idx = None
         self._update_aoi_controls()
+
+    def _resolve_toa_for_aoi_index(self, index: int) -> Optional[float]:
+        """Resolve the synchronized `toa_s` timestamp for staged AOI entry `index`."""
+        cam_toas: List[float] = []
+        for cam_id in self._camera_order:
+            worker = self._workers.get(cam_id)
+            frame_arr = self._frame_idx_buffers.get(cam_id)
+            valid_arr = self._valid_buffers.get(cam_id)
+            is_valid = True if valid_arr is None or index >= len(valid_arr) else bool(valid_arr[index])
+            if is_valid and worker is not None and frame_arr is not None and index < len(frame_arr):
+                fid = int(frame_arr[index])
+                if 0 <= fid < len(worker.toas):
+                    cam_toas.append(float(worker.toas[fid]))
+        if cam_toas:
+            return float(np.median(cam_toas))
+        if 0 <= index < len(self._toa_buffers):
+            toa = float(self._toa_buffers[index])
+            if np.isfinite(toa):
+                return toa
+        return None
+
+    def jump_to_aoi(self, index: int) -> bool:
+        """Jump to staged AOI entry `index`, showing its valid bboxes and syncing timeline & modalities."""
+        count = self.added_aoi_count
+        if count <= 0 or index < 0 or index >= count:
+            return False
+
+        self._current_aoi_idx = int(index)
+        self._roi_active = True
+
+        for cam_id in self._camera_order:
+            viewport = self._viewports.get(cam_id)
+            bbox_arr = self._bbox_buffers.get(cam_id)
+            valid_arr = self._valid_buffers.get(cam_id)
+            if viewport is None or bbox_arr is None or index >= len(bbox_arr):
+                continue
+            is_valid = True if valid_arr is None or index >= len(valid_arr) else bool(valid_arr[index])
+            if is_valid and not np.isnan(bbox_arr[index]).any():
+                x1, y1, x2, y2 = (float(v) for v in bbox_arr[index])
+                viewport.canvas.set_roi_visible(True)
+                viewport.canvas.set_roi_bbox((x1, y1, x2, y2))
+            else:
+                viewport.canvas.set_roi_visible(False)
+
+        target_toa_s = self._resolve_toa_for_aoi_index(index)
+        self._syncing_aoi_jump = True
+        try:
+            if target_toa_s is not None:
+                self.playback_engine.pause()
+                self.playback_engine.set_time(target_toa_s)
+        finally:
+            self._syncing_aoi_jump = False
+
+        self._editing_aoi_idx = int(index)
+        self._update_aoi_controls()
+        return True
+
+    def prev_aoi(self) -> bool:
+        """Jump to the previous selected AOI bounding box entry."""
+        count = self.added_aoi_count
+        if count <= 0:
+            return False
+        if self._current_aoi_idx is None:
+            target = count - 1
+        else:
+            target = max(0, self._current_aoi_idx - 1)
+        return self.jump_to_aoi(target)
+
+    def next_aoi(self) -> bool:
+        """Jump to the next selected AOI bounding box entry."""
+        count = self.added_aoi_count
+        if count <= 0:
+            return False
+        if self._current_aoi_idx is None:
+            target = 0
+        else:
+            target = min(count - 1, self._current_aoi_idx + 1)
+        return self.jump_to_aoi(target)
+
+    def load_aoi_zarr(self, input_path: str | Path) -> int:
+        """Load an existing `.zarr` AOI collection into the staging buffers for inspection or extension."""
+        src = Path(input_path)
+        if not src.exists():
+            raise FileNotFoundError(f'Zarr store not found: {src}')
+
+        root = zarr.open_group(store=str(src), mode='r')
+        if 'bboxes' not in root or 'frame_ids' not in root:
+            raise ValueError('Invalid AOI Zarr store: missing "bboxes" or "frame_ids" groups.')
+
+        bboxes_group = root['bboxes']
+        frame_ids_group = root['frame_ids']
+
+        if self._camera_order:
+            target_cameras = list(self._camera_order)
+        else:
+            attr_cams = root.attrs.get('camera_ids')
+            if attr_cams:
+                target_cameras = [str(c) for c in attr_cams]
+            else:
+                target_cameras = [
+                    k[4:] if k.startswith('cam_') else k
+                    for k in sorted(bboxes_group.keys())
+                ]
+
+        if not target_cameras:
+            raise ValueError('No camera datasets found in AOI Zarr store.')
+
+        loaded_bboxes: Dict[str, np.ndarray] = {}
+        loaded_frames: Dict[str, np.ndarray] = {}
+        loaded_valid: Dict[str, np.ndarray] = {}
+        valid_group = root['valid'] if 'valid' in root else None
+        expected_len: Optional[int] = None
+
+        for cam_id in target_cameras:
+            cam_key = cam_id if cam_id.startswith('cam_') else f'cam_{cam_id}'
+            if cam_key not in bboxes_group or cam_key not in frame_ids_group:
+                raise ValueError(f'Missing dataset "{cam_key}" in AOI Zarr store.')
+
+            b_arr = np.asarray(bboxes_group[cam_key][:], dtype=np.float32)
+            f_arr = np.asarray(frame_ids_group[cam_key][:], dtype=np.int64)
+            if b_arr.ndim != 2 or b_arr.shape[1] != 4:
+                raise ValueError(f'Unexpected bbox shape {b_arr.shape} for "{cam_key}" (expected (N, 4)).')
+            if f_arr.ndim != 1 or f_arr.shape[0] != b_arr.shape[0]:
+                raise ValueError(f'Frame ID length {f_arr.shape} does not match bboxes {b_arr.shape} for "{cam_key}".')
+
+            if expected_len is None:
+                expected_len = int(b_arr.shape[0])
+            elif int(b_arr.shape[0]) != expected_len:
+                raise ValueError(f'Inconsistent number of timesteps across cameras for "{cam_key}".')
+
+            if valid_group is not None and cam_key in valid_group:
+                v_arr = np.asarray(valid_group[cam_key][:], dtype=bool)
+                if v_arr.shape != (expected_len,):
+                    raise ValueError(f'Unexpected valid mask shape {v_arr.shape} for "{cam_key}".')
+            else:
+                v_arr = (~np.isnan(b_arr).any(axis=1)) & (f_arr >= 0)
+
+            loaded_bboxes[cam_id] = b_arr
+            loaded_frames[cam_id] = f_arr
+            loaded_valid[cam_id] = v_arr
+
+        n_entries = expected_len or 0
+        if 'toa_s' in root:
+            loaded_toas = np.asarray(root['toa_s'][:], dtype=np.float64)
+            if loaded_toas.shape != (n_entries,):
+                loaded_toas = np.full((n_entries,), np.nan, dtype=np.float64)
+        else:
+            loaded_toas = np.full((n_entries,), np.nan, dtype=np.float64)
+
+        if not self._camera_order:
+            self._camera_order = list(target_cameras)
+        self._bbox_buffers = loaded_bboxes
+        self._frame_idx_buffers = loaded_frames
+        self._valid_buffers = loaded_valid
+        self._toa_buffers = loaded_toas
+
+        if n_entries > 0:
+            self.jump_to_aoi(0)
+        else:
+            self._current_aoi_idx = None
+            self._editing_aoi_idx = None
+            self._update_aoi_controls()
+
+        return n_entries
+
+    def _on_load_aoi_clicked(self):
+        dir_path = QtWidgets.QFileDialog.getExistingDirectory(
+            self,
+            'Load Existing AOI Zarr Collection',
+            '',
+        )
+        if not dir_path:
+            return
+
+        try:
+            n_loaded = self.load_aoi_zarr(dir_path)
+            QtWidgets.QMessageBox.information(
+                self,
+                'Load Complete',
+                f'Loaded {n_loaded} multi-view AOI entries from:\n{dir_path}',
+            )
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(
+                self,
+                'Load Failed',
+                f'Failed to load Zarr store:\n{e}',
+            )
 
     def export_aoi_zarr(self, output_path: str | Path) -> Path:
         """Export staged per-camera bounding boxes and frame IDs into a single Zarr v3 store."""
@@ -1007,11 +1330,16 @@ class VideoGridDock(QtWidgets.QDockWidget):
 
         bboxes_group = root.create_group('bboxes')
         frame_ids_group = root.create_group('frame_ids')
+        valid_group = root.create_group('valid')
 
         for cam_id in self._camera_order:
             cam_key = cam_id if cam_id.startswith('cam_') else f'cam_{cam_id}'
             bbox_arr = np.asarray(self._bbox_buffers[cam_id], dtype=np.float32)
             frame_arr = np.asarray(self._frame_idx_buffers[cam_id], dtype=np.int64)
+            valid_arr = np.asarray(
+                self._valid_buffers.get(cam_id, np.ones((len(frame_arr),), dtype=bool)),
+                dtype=bool,
+            )
 
             b_ds = bboxes_group.create_array(cam_key, data=bbox_arr)
             b_ds.attrs['camera_id'] = cam_id
@@ -1024,6 +1352,12 @@ class VideoGridDock(QtWidgets.QDockWidget):
 
             f_ds = frame_ids_group.create_array(cam_key, data=frame_arr)
             f_ds.attrs['camera_id'] = cam_id
+
+            v_ds = valid_group.create_array(cam_key, data=valid_arr)
+            v_ds.attrs['camera_id'] = cam_id
+
+        if len(self._toa_buffers) == self.added_aoi_count and np.all(np.isfinite(self._toa_buffers)):
+            root.create_array('toa_s', data=np.asarray(self._toa_buffers, dtype=np.float64))
 
         return dest
 
@@ -1121,6 +1455,8 @@ class VideoGridDock(QtWidgets.QDockWidget):
 
     def _on_time_changed(self, current_toa_s: float):
         """Request nearest frame for each camera when timeline advances."""
+        if not self._syncing_aoi_jump:
+            self._editing_aoi_idx = None
         for cam_id, worker in self._workers.items():
             frame_id = worker.get_frame_for_toa(current_toa_s)
             worker.request_frame(frame_id, current_toa_s)
