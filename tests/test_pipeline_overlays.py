@@ -90,9 +90,60 @@ class TestPipelineOverlays(unittest.TestCase):
         self.assertFalse(target.isNull())
 
         # Toggle options
-        canvas.set_overlay_visibility(show_bbox=False, show_mask=False, show_pose=False, show_reid_label=False)
+        canvas.set_overlay_visibility(show_bbox=False, show_mask=False, show_pose=False, show_reid_label=False, show_detections=False)
         canvas.render(target)
         self.assertFalse(target.isNull())
+
+    def test_raw_detections_parquet_and_toggle(self):
+        det_parquet = Path(r'C:\Users\maxim\Documents\Code\Frameworks\hermes-gait-analysis\data\01_ingestion\detections.parquet')
+        if det_parquet.exists():
+            mgr = PipelineOverlayManager(detections_parquet_path=det_parquet)
+            try:
+                multi_entry = next(
+                    (
+                        entry
+                        for entry in mgr._frame_data.values()
+                        if entry.all_detections and len(entry.all_detections) >= 2
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(multi_entry)
+                data = mgr.get_overlay_data(multi_entry.cam_id, multi_entry.frame_idx)
+                self.assertIsNotNone(data)
+                self.assertIsNotNone(data.all_detections)
+                self.assertGreaterEqual(len(data.all_detections), 2)
+            finally:
+                mgr.stop()
+
+        canvas = VideoCanvasWidget()
+        canvas.resize(640, 360)
+        frame_img = QtGui.QImage(1920, 1080, QtGui.QImage.Format.Format_RGB888)
+        frame_img.fill(QtGui.QColor(25, 25, 30))
+        canvas.set_pixmap(QtGui.QPixmap.fromImage(frame_img))
+
+        overlay = FrameOverlayData(
+            cam_id='40478064',
+            frame_idx=2262,
+            t_mid_sec=75.4,
+            subj_present=False,
+            reid_cosine_sim=0.0,
+            all_detections=[
+                {'bbox_xyxy': (100.0, 100.0, 300.0, 400.0), 'det_score': 0.77, 'is_target': False},
+                {'bbox_xyxy': (400.0, 150.0, 550.0, 350.0), 'det_score': 0.25, 'is_target': False},
+            ],
+        )
+        canvas.set_overlay(overlay)
+
+        target_on = QtGui.QPixmap(640, 360)
+        canvas.render(target_on)
+        self.assertTrue(canvas.show_detections)
+
+        canvas.set_overlay_visibility(show_detections=False)
+        self.assertFalse(canvas.show_detections)
+        target_off = QtGui.QPixmap(640, 360)
+        canvas.render(target_off)
+
+        self.assertNotEqual(target_on.toImage(), target_off.toImage())
 
 
 if __name__ == '__main__':

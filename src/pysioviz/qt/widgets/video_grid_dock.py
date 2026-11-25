@@ -56,11 +56,16 @@ class VideoCanvasWidget(QtWidgets.QWidget):
     _BOX_WASH_COLOR = QtGui.QColor(56, 189, 248, 22)
     _BOX_PEN = QtGui.QPen(QtGui.QColor('#38bdf8'), 1.8)
     _CORNER_PEN = QtGui.QPen(QtGui.QColor('#00f5d4'), 2.6)
-    _BADGE_FONT = QtGui.QFont('Segoe UI', 8, QtGui.QFont.Weight.Bold)
+    _BADGE_FONT = QtGui.QFont('Segoe UI', 6, QtGui.QFont.Weight.Bold)
     _BADGE_FM = QtGui.QFontMetrics(_BADGE_FONT)
     _BADGE_BORDER_PEN = QtGui.QPen(QtGui.QColor('#00f5d4'), 1.0)
     _BADGE_BG_BRUSH = QtGui.QBrush(QtGui.QColor(15, 23, 42, 220))
     _BADGE_TEXT_PEN = QtGui.QPen(QtGui.QColor('#f8fafc'))
+    _DET_BOX_PEN = QtGui.QPen(QtGui.QColor('#d4d4d8'), 1.3)
+    _DET_TAB_WIDTH_PX = 30.0
+    _DET_BADGE_BORDER_PEN = QtGui.QPen(QtGui.QColor('#d4d4d8'), 1.0)
+    _DET_BADGE_BG_BRUSH = QtGui.QBrush(QtGui.QColor(15, 23, 42, 220))
+    _DET_BADGE_TEXT_PEN = QtGui.QPen(QtGui.QColor('#e2e8f0'))
     _REPROJ_PEN = QtGui.QPen(QtGui.QColor('#38bdf8'), 2.2)
     _BONE_PEN = QtGui.QPen(QtGui.QColor('#a855f7'), 2.0)
     _JOINT_BORDER_PEN = QtGui.QPen(QtGui.QColor('#0b0c10'), 1.0)
@@ -99,6 +104,7 @@ class VideoCanvasWidget(QtWidgets.QWidget):
         self.show_mask: bool = True
         self.show_pose: bool = True
         self.show_reid_label: bool = True
+        self.show_detections: bool = True
 
         # Interactive pink AOI bounding box state (stored in original video pixel coordinates xyxy)
         self._roi_visible: bool = False
@@ -140,6 +146,7 @@ class VideoCanvasWidget(QtWidgets.QWidget):
         show_mask: Optional[bool] = None,
         show_pose: Optional[bool] = None,
         show_reid_label: Optional[bool] = None,
+        show_detections: Optional[bool] = None,
     ):
         if show_bbox is not None:
             self.show_bbox = show_bbox
@@ -149,6 +156,8 @@ class VideoCanvasWidget(QtWidgets.QWidget):
             self.show_pose = show_pose
         if show_reid_label is not None:
             self.show_reid_label = show_reid_label
+        if show_detections is not None:
+            self.show_detections = show_detections
         self.update()
 
     def _get_image_transform(self) -> Optional[Tuple[int, int, int, int, float, float, float, float]]:
@@ -480,6 +489,49 @@ class VideoCanvasWidget(QtWidgets.QWidget):
                 )
                 painter.drawImage(mask_rect, mask_qimg)
 
+            # 1b. Overlay Raw Detector Bounding Boxes (detections.parquet)
+            if (
+                self.show_detections
+                and self._current_overlay is not None
+                and self._current_overlay.all_detections
+            ):
+                for det in self._current_overlay.all_detections:
+                    bbox = det.get('bbox_xyxy')
+                    if not bbox or len(bbox) != 4:
+                        continue
+                    dx1, dy1, dx2, dy2 = bbox
+                    if dx2 <= dx1 or dy2 <= dy1:
+                        continue
+
+                    rx = x + dx1 * sx
+                    ry = y + dy1 * sy
+                    rw = (dx2 - dx1) * sx
+                    rh = (dy2 - dy1) * sy
+                    det_rect = QtCore.QRectF(rx, ry, rw, rh)
+
+                    painter.setPen(self._DET_BOX_PEN)
+                    painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                    painter.drawRect(det_rect)
+
+                    det_score = det.get('det_score')
+                    if det_score is not None and np.isfinite(det_score):
+                        score_text = f'{float(det_score):.2f}'
+                        painter.setFont(self._BADGE_FONT)
+                        text_h = self._BADGE_FM.height()
+
+                        tab_w = self._DET_TAB_WIDTH_PX
+                        tab_h = text_h + 2.0
+                        tab_x = rx + rw - tab_w
+                        tab_y = ry
+                        score_rect = QtCore.QRectF(tab_x, tab_y, tab_w, tab_h)
+
+                        painter.setPen(self._DET_BADGE_BORDER_PEN)
+                        painter.setBrush(self._DET_BADGE_BG_BRUSH)
+                        painter.drawRect(score_rect)
+
+                        painter.setPen(self._DET_BADGE_TEXT_PEN)
+                        painter.drawText(score_rect, QtCore.Qt.AlignmentFlag.AlignCenter, score_text)
+
             # 2. Overlay Bounding Box (Parquet)
             if (
                 self.show_bbox
@@ -495,9 +547,9 @@ class VideoCanvasWidget(QtWidgets.QWidget):
                     rh = (by2 - by1) * sy
                     rect = QtCore.QRectF(rx, ry, rw, rh)
 
-                    # Semi-transparent wash & neon cyan boundary
-                    painter.fillRect(rect, self._BOX_WASH_COLOR)
+                    # Neon cyan boundary only (no interior fill)
                     painter.setPen(self._BOX_PEN)
+                    painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
                     painter.drawRoundedRect(rect, 3.0, 3.0)
 
                     # High-tech corner bracket accents (batched drawLines)
@@ -1402,6 +1454,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
         show_mask: Optional[bool] = None,
         show_pose: Optional[bool] = None,
         show_reid_label: Optional[bool] = None,
+        show_detections: Optional[bool] = None,
     ):
         """Update overlay visibility across all registered camera viewports."""
         if self.overlay_manager:
@@ -1413,6 +1466,8 @@ class VideoGridDock(QtWidgets.QDockWidget):
                 self.overlay_manager.show_poses = show_pose
             if show_reid_label is not None:
                 self.overlay_manager.show_reid_labels = show_reid_label
+            if show_detections is not None:
+                self.overlay_manager.show_detections = show_detections
 
         for viewport in self._viewports.values():
             viewport.canvas.set_overlay_visibility(
@@ -1420,6 +1475,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
                 show_mask=show_mask,
                 show_pose=show_pose,
                 show_reid_label=show_reid_label,
+                show_detections=show_detections,
             )
 
     def add_camera(

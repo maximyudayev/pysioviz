@@ -152,6 +152,7 @@ class PipelineOverlayManager:
         self.show_masks: bool = True
         self.show_poses: bool = True
         self.show_reid_labels: bool = True
+        self.show_detections: bool = True
 
         self._load_all()
         self._prefetch_thread.start()

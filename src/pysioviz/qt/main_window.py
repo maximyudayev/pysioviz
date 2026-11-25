@@ -270,6 +270,13 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         )
         overlays_menu.addAction(self.show_reid_label_action)
 
+        self.show_detections_action = QtGui.QAction('Show Raw Detector Bounding Boxes', self, checkable=True)
+        self.show_detections_action.setChecked(True)
+        self.show_detections_action.triggered.connect(
+            lambda checked: self.video_grid_dock.set_overlay_visibility(show_detections=checked)
+        )
+        overlays_menu.addAction(self.show_detections_action)
+
         # Playback Menu
         playback_menu = menubar.addMenu('&Playback')
 
