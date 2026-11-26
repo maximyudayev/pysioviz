@@ -86,7 +86,9 @@ class TestVideoGridAOI(unittest.TestCase):
             self.assertFalse(dock._roi_active)
             self.assertFalse(dock.add_aoi_btn.isEnabled())
             self.assertEqual(dock.added_aoi_count, 0)
-            self.assertEqual(dock.aoi_count_label.text(), 'Added: 0')
+            self.assertEqual(dock.aoi_index_input.text(), '0')
+            self.assertFalse(dock.aoi_index_input.isEnabled())
+            self.assertEqual(dock.aoi_count_label.text(), '/ 0')
             for vp in viewports:
                 self.assertFalse(vp.canvas.is_roi_visible())
                 self.assertIsNone(vp.canvas.get_roi_bbox())
@@ -158,7 +160,9 @@ class TestVideoGridAOI(unittest.TestCase):
 
             dock.add_aoi_btn.click()
             self.assertEqual(dock.added_aoi_count, 1)
-            self.assertEqual(dock.aoi_count_label.text(), 'Added: 1 (1/1)')
+            self.assertTrue(dock.aoi_index_input.isEnabled())
+            self.assertEqual(dock.aoi_index_input.text(), '1')
+            self.assertEqual(dock.aoi_count_label.text(), '/ 1')
             self.assertTrue(dock.export_aoi_btn.isEnabled())
 
             # Timestep 2: advance frames and adjust boxes
@@ -170,7 +174,8 @@ class TestVideoGridAOI(unittest.TestCase):
 
             dock.add_aoi_btn.click()
             self.assertEqual(dock.added_aoi_count, 2)
-            self.assertEqual(dock.aoi_count_label.text(), 'Added: 2 (2/2)')
+            self.assertEqual(dock.aoi_index_input.text(), '2')
+            self.assertEqual(dock.aoi_count_label.text(), '/ 2')
 
             # Verify numpy staging buffers
             for idx, vp in enumerate(viewports):
@@ -285,6 +290,7 @@ class TestVideoGridAOI(unittest.TestCase):
                 # Navigate Previous -> index 1 (t=25.0s)
                 dock.prev_aoi_btn.click()
                 self.assertEqual(dock._current_aoi_idx, 1)
+                self.assertEqual(dock.aoi_index_input.text(), '2')
                 self.assertAlmostEqual(dock.playback_engine.current_toa_s, 25.0, places=4)
                 self.assertAlmostEqual(viewports[0].canvas.get_roi_bbox()[0], 200.0, places=2)
                 self.assertTrue(dock.prev_aoi_btn.isEnabled())
@@ -293,6 +299,7 @@ class TestVideoGridAOI(unittest.TestCase):
                 # Navigate Previous -> index 0 (t=10.0s)
                 dock.prev_aoi_btn.click()
                 self.assertEqual(dock._current_aoi_idx, 0)
+                self.assertEqual(dock.aoi_index_input.text(), '1')
                 self.assertAlmostEqual(dock.playback_engine.current_toa_s, 10.0, places=4)
                 self.assertAlmostEqual(viewports[0].canvas.get_roi_bbox()[0], 100.0, places=2)
                 self.assertFalse(dock.prev_aoi_btn.isEnabled())
@@ -300,13 +307,50 @@ class TestVideoGridAOI(unittest.TestCase):
                 # Navigate Next -> index 1 (t=25.0s), Next -> index 2 (t=40.0s)
                 dock.next_aoi_btn.click()
                 self.assertEqual(dock._current_aoi_idx, 1)
+                self.assertEqual(dock.aoi_index_input.text(), '2')
                 self.assertAlmostEqual(dock.playback_engine.current_toa_s, 25.0, places=4)
                 dock.next_aoi_btn.click()
                 self.assertEqual(dock._current_aoi_idx, 2)
+                self.assertEqual(dock.aoi_index_input.text(), '3')
                 self.assertAlmostEqual(dock.playback_engine.current_toa_s, 40.0, places=4)
                 self.assertAlmostEqual(viewports[0].canvas.get_roi_bbox()[0], 300.0, places=2)
                 self.assertIn(25.0, emitted_times)
                 self.assertIn(10.0, emitted_times)
+
+                # Direct navigation via editable counter field: jump to 1 (index 0, t=10.0s)
+                dock.aoi_index_input.setText('1')
+                dock.aoi_index_input.returnPressed.emit()
+                self.assertEqual(dock._current_aoi_idx, 0)
+                self.assertEqual(dock.aoi_index_input.text(), '1')
+                self.assertAlmostEqual(dock.playback_engine.current_toa_s, 10.0, places=4)
+                self.assertAlmostEqual(viewports[0].canvas.get_roi_bbox()[0], 100.0, places=2)
+
+                # Direct navigation: jump to 2 (index 1, t=25.0s) via editingFinished
+                dock.aoi_index_input.setText('2')
+                dock.aoi_index_input.editingFinished.emit()
+                self.assertEqual(dock._current_aoi_idx, 1)
+                self.assertEqual(dock.aoi_index_input.text(), '2')
+                self.assertAlmostEqual(dock.playback_engine.current_toa_s, 25.0, places=4)
+
+                # Out-of-range high value clamps to last AOI (3 -> index 2)
+                dock.aoi_index_input.setText('99')
+                dock.aoi_index_input.returnPressed.emit()
+                self.assertEqual(dock._current_aoi_idx, 2)
+                self.assertEqual(dock.aoi_index_input.text(), '3')
+                self.assertAlmostEqual(dock.playback_engine.current_toa_s, 40.0, places=4)
+
+                # Out-of-range low value clamps to first AOI (0 -> index 0)
+                dock.aoi_index_input.setText('0')
+                dock.aoi_index_input.returnPressed.emit()
+                self.assertEqual(dock._current_aoi_idx, 0)
+                self.assertEqual(dock.aoi_index_input.text(), '1')
+                self.assertAlmostEqual(dock.playback_engine.current_toa_s, 10.0, places=4)
+
+                # Empty input reverts to current AOI index without changing selection
+                dock.aoi_index_input.setText('')
+                dock.aoi_index_input.returnPressed.emit()
+                self.assertEqual(dock._current_aoi_idx, 0)
+                self.assertEqual(dock.aoi_index_input.text(), '1')
         finally:
             dock.close()
 

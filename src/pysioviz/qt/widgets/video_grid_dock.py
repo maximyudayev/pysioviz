@@ -1152,6 +1152,25 @@ class VideoGridDock(QtWidgets.QDockWidget):
                 color: #475569;
                 border-color: #262938;
             }
+            QLineEdit {
+                background-color: #1e2030;
+                color: #f1f5f9;
+                border: 1px solid #3b3f54;
+                border-radius: 4px;
+                padding: 2px 4px;
+                font-weight: 700;
+                font-family: Consolas, monospace;
+                font-size: 11px;
+            }
+            QLineEdit:focus {
+                border-color: #f472b6;
+                background-color: #272738;
+            }
+            QLineEdit:disabled {
+                background-color: #1a1b26;
+                color: #475569;
+                border-color: #262938;
+            }
         """)
 
         layout = QtWidgets.QHBoxLayout(bar)
@@ -1168,7 +1187,17 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self.prev_aoi_btn.clicked.connect(self.prev_aoi)
         layout.addWidget(self.prev_aoi_btn)
 
-        self.aoi_count_label = QtWidgets.QLabel('Added: 0')
+        self.aoi_index_input = QtWidgets.QLineEdit('0')
+        self.aoi_index_input.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.aoi_index_input.setFixedWidth(44)
+        self.aoi_index_input.setToolTip('Enter AOI seed box number (1-based) and press Enter to jump')
+        self._aoi_index_validator = QtGui.QIntValidator(0, 0, self.aoi_index_input)
+        self.aoi_index_input.setValidator(self._aoi_index_validator)
+        self.aoi_index_input.returnPressed.connect(self._on_aoi_index_return_pressed)
+        self.aoi_index_input.editingFinished.connect(self._on_aoi_index_entered)
+        layout.addWidget(self.aoi_index_input)
+
+        self.aoi_count_label = QtWidgets.QLabel('/ 0')
         self.aoi_count_label.setStyleSheet(
             'color: #f1f5f9; font-weight: 700; font-family: Consolas, monospace; border: none; background: transparent;'
         )
@@ -1224,10 +1253,19 @@ class VideoGridDock(QtWidgets.QDockWidget):
         any_roi_visible = self._roi_active and any(
             vp.canvas.is_roi_visible() for vp in self._viewports.values()
         )
-        if count > 0 and self._current_aoi_idx is not None:
-            self.aoi_count_label.setText(f'Added: {count} ({self._current_aoi_idx + 1}/{count})')
-        else:
-            self.aoi_count_label.setText(f'Added: {count}')
+        with QtCore.QSignalBlocker(self.aoi_index_input):
+            if count > 0:
+                self._aoi_index_validator.setRange(1, count)
+                self.aoi_index_input.setEnabled(True)
+                if self._current_aoi_idx is not None:
+                    self.aoi_index_input.setText(str(self._current_aoi_idx + 1))
+                else:
+                    self.aoi_index_input.setText('')
+            else:
+                self._aoi_index_validator.setRange(0, 0)
+                self.aoi_index_input.setEnabled(False)
+                self.aoi_index_input.setText('0')
+        self.aoi_count_label.setText(f'/ {count}')
 
         self.add_aoi_btn.setEnabled(any_roi_visible and has_cameras)
         self.export_aoi_btn.setEnabled(count > 0)
@@ -1486,6 +1524,32 @@ class VideoGridDock(QtWidgets.QDockWidget):
         else:
             target = min(count - 1, self._current_aoi_idx + 1)
         return self.jump_to_aoi(target)
+
+    def _on_aoi_index_entered(self):
+        """Jump to the 1-based AOI index entered by the user in the editable counter field."""
+        count = self.added_aoi_count
+        if count <= 0:
+            self._update_aoi_controls()
+            return
+        text = self.aoi_index_input.text().strip()
+        if not text:
+            self._update_aoi_controls()
+            return
+        try:
+            entered = int(text)
+        except ValueError:
+            self._update_aoi_controls()
+            return
+        target_idx = max(0, min(count - 1, entered - 1))
+        if target_idx != self._current_aoi_idx or not self._roi_active:
+            self.jump_to_aoi(target_idx)
+        else:
+            self._update_aoi_controls()
+
+    def _on_aoi_index_return_pressed(self):
+        """Commit the typed AOI index on Enter and release focus back to the main window."""
+        self._on_aoi_index_entered()
+        self.aoi_index_input.clearFocus()
 
     def load_aoi_zarr(self, input_path: str | Path) -> int:
         """Load an existing `.zarr` AOI collection into the staging buffers for inspection or extension."""
