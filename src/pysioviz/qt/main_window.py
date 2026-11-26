@@ -59,6 +59,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.overlay_parquet: Optional[str] = overlay_parquet
         self.overlay_zarr: Optional[str] = overlay_zarr
         self.overlay_manager: Optional[PipelineOverlayManager] = None
+        self._confirming_exit: bool = False
 
         # Enable dock nesting and customize corners for spanning top and bottom docks
         self.setDockNestingEnabled(True)
@@ -710,8 +711,65 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
             'GitHub</a>.',
         )
 
+    def get_unsaved_items(self) -> list[str]:
+        """Return human-readable names of docks with unsaved progress."""
+        unsaved: list[str] = []
+        if hasattr(self, 'timeline_dock') and self.timeline_dock.has_unsaved_changes:
+            unsaved.append('Annotations')
+        if hasattr(self, 'notes_dock') and self.notes_dock.has_unsaved_changes:
+            unsaved.append('Notes')
+        if hasattr(self, 'video_grid_dock') and self.video_grid_dock.has_unsaved_changes:
+            unsaved.append('AOI Boxes')
+        return unsaved
+
+    def has_unsaved_changes(self) -> bool:
+        """Return True if any annotations, notes, or AOI boxes have unsaved progress."""
+        return bool(self.get_unsaved_items())
+
+    def _confirm_exit_if_unsaved(self) -> bool:
+        """Prompt the user to confirm exiting when unsaved progress exists.
+
+        Returns True if the application should exit, or False to abort closing.
+        """
+        unsaved_items = self.get_unsaved_items()
+        if not unsaved_items:
+            return True
+
+        if self._confirming_exit:
+            return False
+
+        self._confirming_exit = True
+        try:
+            bullet_list = '\n'.join(f'  • {item}' for item in unsaved_items)
+            message = (
+                f'You have unsaved progress in:\n{bullet_list}\n\n'
+                'Are you sure you want to exit without saving?'
+            )
+            reply = QtWidgets.QMessageBox.warning(
+                self,
+                'Unsaved Progress',
+                message,
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            return reply == QtWidgets.QMessageBox.StandardButton.Yes
+        finally:
+            self._confirming_exit = False
+
+    def request_close_from_signal(self):
+        """Handle an external termination signal (e.g., Ctrl+C / SIGINT) on the Qt main thread."""
+        if self._confirming_exit:
+            return
+        self.raise_()
+        self.activateWindow()
+        self.close()
+
     def closeEvent(self, event: QtGui.QCloseEvent):
-        """Cleanly stop playback and all asynchronous worker threads upon window close."""
+        """Confirm exit if unsaved progress exists, then cleanly stop worker threads."""
+        if not self._confirm_exit_if_unsaved():
+            event.ignore()
+            return
+
         self.playback_engine.pause()
         if hasattr(self, 'video_grid_dock'):
             self.video_grid_dock.stop_all()

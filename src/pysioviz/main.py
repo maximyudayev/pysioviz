@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import argparse
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -47,6 +48,28 @@ def _update_icons(
     icon = _get_icon(app)
     app.setWindowIcon(icon)
     window.setWindowIcon(icon)
+
+
+def _install_sigint_handler(window: PysiovizMainWindow) -> QtCore.QTimer:
+    """Route terminal Ctrl+C (SIGINT) into the Qt event loop so exit confirmation runs cleanly."""
+    pending_sigint = {'triggered': False}
+
+    def _handle_sigint(_signum, _frame):
+        pending_sigint['triggered'] = True
+
+    signal.signal(signal.SIGINT, _handle_sigint)
+
+    timer = QtCore.QTimer(window)
+    timer.setInterval(150)
+
+    def _poll_sigint():
+        if pending_sigint['triggered']:
+            pending_sigint['triggered'] = False
+            window.request_close_from_signal()
+
+    timer.timeout.connect(_poll_sigint)
+    timer.start()
+    return timer
 
 
 def main(argv: list[str] | None = None):
@@ -129,6 +152,9 @@ def main(argv: list[str] | None = None):
     app.styleHints().colorSchemeChanged.connect(lambda _: _update_icons(app, window))
 
     window.show()
+
+    # Route terminal Ctrl+C (SIGINT) through window.close() so unsaved-progress confirmation runs
+    _sigint_timer = _install_sigint_handler(window)  # noqa: F841
 
     # Re-send WM_SETICON after startup once the event loop has settled
     #   to force Windows Taskbar to redraw and replace any fallback python.exe icon

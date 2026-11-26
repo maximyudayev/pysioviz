@@ -39,6 +39,7 @@ class NotesEditorDock(QtWidgets.QDockWidget):
         self.setAllowedAreas(QtCore.Qt.DockWidgetArea.AllDockWidgetAreas)
 
         self._notes: List[NaturalLanguageNote] = []
+        self._has_unsaved_changes: bool = False
 
         self._build_ui()
         self.playback_engine.time_changed.connect(self._on_time_changed)
@@ -264,6 +265,11 @@ class NotesEditorDock(QtWidgets.QDockWidget):
     def _set_end_to_current(self):
         self.end_input.setText(f'{self.playback_engine.current_toa_s:.4f}')
 
+    @property
+    def has_unsaved_changes(self) -> bool:
+        """Return True if notes have been modified since last export or draft text is present."""
+        return (self._has_unsaved_changes and bool(self._notes)) or bool(self.note_edit.toPlainText().strip())
+
     def _on_add_note(self):
         text = self.note_edit.toPlainText().strip()
         if not text:
@@ -292,6 +298,7 @@ class NotesEditorDock(QtWidgets.QDockWidget):
         )
 
         self._notes.append(note)
+        self._has_unsaved_changes = True
         self._refresh_table()
         self.note_edit.clear()
         self.note_added.emit(note)
@@ -317,6 +324,7 @@ class NotesEditorDock(QtWidgets.QDockWidget):
     def _delete_note_at(self, idx: int):
         if 0 <= idx < len(self._notes):
             n = self._notes.pop(idx)
+            self._has_unsaved_changes = bool(self._notes)
             self._refresh_table()
             self.note_deleted.emit(n.note_id)
 
@@ -333,4 +341,5 @@ class NotesEditorDock(QtWidgets.QDockWidget):
             data = [asdict(n) for n in self._notes]
             with open(fn, 'w') as f:
                 json.dump(data, f, indent=2)
+            self._has_unsaved_changes = False
             QtWidgets.QMessageBox.information(self, 'Exported', f'Successfully exported {len(data)} notes.')

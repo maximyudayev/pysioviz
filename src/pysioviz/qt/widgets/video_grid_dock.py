@@ -1098,6 +1098,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self._current_aoi_idx: Optional[int] = None
         self._editing_aoi_idx: Optional[int] = None
         self._syncing_aoi_jump: bool = False
+        self._has_unsaved_changes: bool = False
 
         container = QtWidgets.QWidget()
         container.setStyleSheet('background-color: #0f1016;')
@@ -1212,6 +1213,11 @@ class VideoGridDock(QtWidgets.QDockWidget):
             return 0
         return min(len(arr) for arr in self._frame_idx_buffers.values())
 
+    @property
+    def has_unsaved_changes(self) -> bool:
+        """Return True if staged AOI boxes have been added or edited since last export/load."""
+        return self._has_unsaved_changes and self.added_aoi_count > 0
+
     def _update_aoi_controls(self):
         count = self.added_aoi_count
         has_cameras = len(self._camera_order) > 0
@@ -1259,6 +1265,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
             self._bbox_buffers[cam_id][idx] = np.array([np.nan, np.nan, np.nan, np.nan], dtype=np.float32)
             self._frame_idx_buffers[cam_id][idx] = np.int64(-1)
             self._valid_buffers[cam_id][idx] = False
+            self._has_unsaved_changes = True
         self._update_aoi_controls()
 
     def _register_viewport(
@@ -1386,6 +1393,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self._toa_buffers = np.append(self._toa_buffers, np.float64(current_toa_s))
         self._current_aoi_idx = self.added_aoi_count - 1
         self._editing_aoi_idx = None
+        self._has_unsaved_changes = True
         self._update_aoi_controls()
         return self.added_aoi_count
 
@@ -1398,6 +1406,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self._toa_buffers = np.empty((0,), dtype=np.float64)
         self._current_aoi_idx = None
         self._editing_aoi_idx = None
+        self._has_unsaved_changes = False
         self._update_aoi_controls()
 
     def _resolve_toa_for_aoi_index(self, index: int) -> Optional[float]:
@@ -1554,6 +1563,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self._frame_idx_buffers = loaded_frames
         self._valid_buffers = loaded_valid
         self._toa_buffers = loaded_toas
+        self._has_unsaved_changes = False
 
         if n_entries > 0:
             self.jump_to_aoi(0)
@@ -1667,6 +1677,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
             toa_arr = np.asarray(self._toa_buffers, dtype=np.float64)[sort_order]
             root.create_array('toa_s', data=toa_arr)
 
+        self._has_unsaved_changes = False
         return dest
 
     def _on_export_aoi_clicked(self):

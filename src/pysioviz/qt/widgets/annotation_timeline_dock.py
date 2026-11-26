@@ -283,6 +283,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
         self.setAllowedAreas(QtCore.Qt.DockWidgetArea.AllDockWidgetAreas)
 
         self._intervals: List[ActivityInterval] = []
+        self._has_unsaved_changes: bool = False
         self._selected_mask: Optional[ActivityMaskItem] = None
         self._label_colors: Dict[str, str] = {}
         for i, act in enumerate(DEFAULT_ACTIVITIES):
@@ -565,13 +566,22 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
             f'Duration: {dur:.3f}s'
         )
 
+    @property
+    def has_unsaved_changes(self) -> bool:
+        """Return True if annotation masks have been modified since last save/load."""
+        return self._has_unsaved_changes and bool(self._intervals)
+
     def _on_mask_changed(self, mask: ActivityMaskItem):
         """Update synchronized ActivityInterval records when mask moves or changes tracks."""
         for inv in self._intervals:
             if inv.mask_item == mask:
-                inv.start_toa_s = self.playback_engine.min_toa_s + mask.start_rel_s
-                inv.end_toa_s = self.playback_engine.min_toa_s + mask.end_rel_s
-                inv.row = mask.row
+                new_start = self.playback_engine.min_toa_s + mask.start_rel_s
+                new_end = self.playback_engine.min_toa_s + mask.end_rel_s
+                if inv.start_toa_s != new_start or inv.end_toa_s != new_end or inv.row != mask.row:
+                    inv.start_toa_s = new_start
+                    inv.end_toa_s = new_end
+                    inv.row = mask.row
+                    self._has_unsaved_changes = True
                 break
         self._on_mask_selected(mask)
 
@@ -581,6 +591,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
             mask = self._selected_mask
             self.plot_widget.removeItem(mask)
             self._intervals = [inv for inv in self._intervals if inv.mask_item != mask]
+            self._has_unsaved_changes = bool(self._intervals)
             self._selected_mask = None
             self.btn_delete_mask.setEnabled(False)
             self.selection_banner.setText('Annotation mask deleted.')
@@ -695,6 +706,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
 
         self.plot_widget.addItem(mask_item)
         self._intervals.append(interval)
+        self._has_unsaved_changes = True
         return interval
 
     def _on_save_hdf5(self):
@@ -734,6 +746,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
                 ds.attrs['total_annotations'] = len(sorted_intervals)
                 ds.attrs['saved_timestamp'] = time.strftime('%Y-%m-%d %H:%M:%S')
 
+            self._has_unsaved_changes = False
             QtWidgets.QMessageBox.information(
                 self, 'Saved', f'Successfully saved {len(sorted_intervals)} annotations to {file_path}.'
             )
@@ -773,6 +786,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
                     r = int(row_data['row']) if 'row' in row_data.dtype.names else (i % 3)
                     self.add_activity_interval(label, s, e, row=r)
 
+            self._has_unsaved_changes = False
             QtWidgets.QMessageBox.information(self, 'Loaded', f'Successfully loaded {len(data)} annotations.')
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, 'Load Error', f'Failed to load annotations: {e}')
