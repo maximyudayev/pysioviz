@@ -701,16 +701,26 @@ class AspectRatioContainer(QtWidgets.QWidget):
 
     def __init__(
         self,
-        child: QtWidgets.QWidget,
+        child: Optional[QtWidgets.QWidget] = None,
         aspect_ratio: float = 16.0 / 9.0,
         parent: Optional[QtWidgets.QWidget] = None,
     ):
         super().__init__(parent)
-        self.child = child
-        self.child.setParent(self)
+        self.child: Optional[QtWidgets.QWidget] = None
         self.aspect_ratio = aspect_ratio
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
         self.setMinimumSize(QtCore.QSize(100, 56))
+        if child is not None:
+            self.set_child(child)
+
+    def set_child(self, child: Optional[QtWidgets.QWidget]):
+        """Attach or detach the managed child widget and update its aspect-locked geometry."""
+        self.child = child
+        if child is not None:
+            if child.parentWidget() is not self:
+                child.setParent(self)
+            child.show()
+            self._update_child_geometry()
 
     def set_aspect_ratio(self, ratio: float):
         if ratio > 0.1:
@@ -718,6 +728,8 @@ class AspectRatioContainer(QtWidgets.QWidget):
             self._update_child_geometry()
 
     def _update_child_geometry(self):
+        if self.child is None or self.child.parentWidget() is not self:
+            return
         w = self.width()
         h = self.height()
         if w <= 0 or h <= 0:
@@ -741,8 +753,140 @@ class AspectRatioContainer(QtWidgets.QWidget):
         self._update_child_geometry()
 
 
+class _ExpandToggleButton(QtWidgets.QToolButton):
+    """Crisp vector expand/collapse icon button for CameraViewportWidget top bars."""
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self._expanded: bool = False
+        self._hovered: bool = False
+        self.setFixedSize(20, 20)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setAutoRaise(True)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self._sync_tooltip()
+
+    def set_expanded(self, expanded: bool):
+        expanded = bool(expanded)
+        if self._expanded != expanded:
+            self._expanded = expanded
+            self._sync_tooltip()
+            self.update()
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def _sync_tooltip(self):
+        self.setToolTip('Restore 2x2 grid view (Esc)' if self._expanded else 'Expand camera view')
+
+    def enterEvent(self, event: QtCore.QEvent):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+
+        rect = QtCore.QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        if self._hovered:
+            bg = QtGui.QColor(56, 189, 248, 48)
+            border = QtGui.QColor('#38bdf8')
+            icon_color = QtGui.QColor('#ffffff')
+        elif self._expanded:
+            bg = QtGui.QColor(56, 189, 248, 34)
+            border = QtGui.QColor('#38bdf8')
+            icon_color = QtGui.QColor('#38bdf8')
+        else:
+            bg = QtGui.QColor(30, 41, 59, 175)
+            border = QtGui.QColor('#334155')
+            icon_color = QtGui.QColor('#cbd5e1')
+
+        painter.setPen(QtGui.QPen(border, 1.0))
+        painter.setBrush(QtGui.QBrush(bg))
+        painter.drawRoundedRect(rect, 3.5, 3.5)
+
+        pen = QtGui.QPen(
+            icon_color,
+            1.5,
+            QtCore.Qt.PenStyle.SolidLine,
+            QtCore.Qt.PenCapStyle.RoundCap,
+            QtCore.Qt.PenJoinStyle.RoundJoin,
+        )
+        painter.setPen(pen)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+
+        w = float(self.width())
+        h = float(self.height())
+        if not self._expanded:
+            # Outward diagonal arrows (expand)
+            # Top-right arrow
+            painter.drawLine(QtCore.QLineF(w - 5.2, 5.2, w - 9.0, 5.2))
+            painter.drawLine(QtCore.QLineF(w - 5.2, 5.2, w - 5.2, 9.0))
+            painter.drawLine(QtCore.QLineF(w - 5.4, 5.4, w - 9.3, 9.3))
+            # Bottom-left arrow
+            painter.drawLine(QtCore.QLineF(5.2, h - 5.2, 9.0, h - 5.2))
+            painter.drawLine(QtCore.QLineF(5.2, h - 5.2, 5.2, h - 9.0))
+            painter.drawLine(QtCore.QLineF(5.4, h - 5.4, 9.3, h - 9.3))
+        else:
+            # Inward diagonal arrows (collapse / restore)
+            # Top-right inward arrow
+            painter.drawLine(QtCore.QLineF(w - 9.0, 9.0, w - 5.4, 9.0))
+            painter.drawLine(QtCore.QLineF(w - 9.0, 9.0, w - 9.0, 5.4))
+            painter.drawLine(QtCore.QLineF(w - 8.8, 8.8, w - 5.0, 5.0))
+            # Bottom-left inward arrow
+            painter.drawLine(QtCore.QLineF(9.0, h - 9.0, 5.4, h - 9.0))
+            painter.drawLine(QtCore.QLineF(9.0, h - 9.0, 9.0, h - 5.4))
+            painter.drawLine(QtCore.QLineF(8.8, h - 8.8, 5.0, h - 5.0))
+
+
+class _VideoGridStage(QtWidgets.QWidget):
+    """Hosts the 2x2 camera grid with an opaque full-area overlay for an expanded camera view."""
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self.grid_layout = QtWidgets.QGridLayout(self)
+        self.grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.grid_layout.setSpacing(4)
+
+        self.expanded_overlay = QtWidgets.QWidget(self)
+        self.expanded_overlay.setStyleSheet('background-color: #0f1016;')
+        self.expanded_overlay.hide()
+
+        overlay_layout = QtWidgets.QVBoxLayout(self.expanded_overlay)
+        overlay_layout.setContentsMargins(0, 0, 0, 0)
+        overlay_layout.setSpacing(0)
+
+        self.expanded_container = AspectRatioContainer(
+            child=None,
+            aspect_ratio=16.0 / 9.0,
+            parent=self.expanded_overlay,
+        )
+        overlay_layout.addWidget(self.expanded_container, stretch=1)
+
+    def sync_overlay_geometry(self):
+        self.expanded_overlay.setGeometry(self.rect())
+        if self.expanded_overlay.isVisible():
+            self.expanded_overlay.raise_()
+            layout = self.expanded_overlay.layout()
+            if layout is not None:
+                layout.activate()
+            self.expanded_container._update_child_geometry()
+
+    def resizeEvent(self, event: QtGui.QResizeEvent):
+        super().resizeEvent(event)
+        self.sync_overlay_geometry()
+
+
 class CameraViewportWidget(QtWidgets.QFrame):
     """Camera viewport card with border directly hugging the video frame and translucent badge overlays."""
+
+    expand_toggled = QtCore.pyqtSignal(str)
 
     _TARGET_PRESENT_STYLE = """
         background-color: rgba(4, 47, 46, 0.90);
@@ -835,6 +979,11 @@ class CameraViewportWidget(QtWidgets.QFrame):
         self.target_badge.hide()
         top_layout.addWidget(self.target_badge)
 
+        # Expand / Restore toggle icon button (Top-Right of Header Bar)
+        self.expand_btn = _ExpandToggleButton(self.top_bar)
+        self.expand_btn.clicked.connect(lambda: self.expand_toggled.emit(self.camera_id))
+        top_layout.addWidget(self.expand_btn)
+
         layout.addWidget(self.top_bar)
 
         # Video Frame Canvas with Live Overlay Rendering
@@ -854,10 +1003,19 @@ class CameraViewportWidget(QtWidgets.QFrame):
             font-family: Consolas, monospace;
         """)
 
+    def set_expanded(self, expanded: bool):
+        """Update expand/collapse icon state on this camera viewport."""
+        self.expand_btn.set_expanded(expanded)
+
+    def is_expanded(self) -> bool:
+        """Return True if this camera viewport is currently expanded."""
+        return self.expand_btn.is_expanded()
+
     def resizeEvent(self, event: QtGui.QResizeEvent):
         super().resizeEvent(event)
         self.footer_label.adjustSize()
         self.footer_label.move(6, max(6, self.height() - self.footer_label.height() - 6))
+        self.footer_label.raise_()
 
     def set_frame(
         self,
@@ -929,6 +1087,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self._viewports: Dict[str, CameraViewportWidget] = {}
         self._containers: Dict[str, AspectRatioContainer] = {}
         self._camera_order: List[str] = []
+        self._expanded_camera_id: Optional[str] = None
 
         # Synchronized multi-view AOI bounding box staging buffers (per camera)
         self._roi_active: bool = False
@@ -949,10 +1108,9 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self.aoi_toolbar = self._build_aoi_toolbar()
         root_layout.addWidget(self.aoi_toolbar)
 
-        self.grid_layout = QtWidgets.QGridLayout()
-        self.grid_layout.setContentsMargins(0, 0, 0, 0)
-        self.grid_layout.setSpacing(4)
-        root_layout.addLayout(self.grid_layout, stretch=1)
+        self._grid_stage = _VideoGridStage(container)
+        self.grid_layout = self._grid_stage.grid_layout
+        root_layout.addWidget(self._grid_stage, stretch=1)
 
         self.setWidget(container)
         self._update_aoi_controls()
@@ -1124,14 +1282,77 @@ class VideoGridDock(QtWidgets.QDockWidget):
 
         viewport.canvas.double_clicked.connect(self._on_canvas_double_clicked)
         viewport.canvas.roi_trashed.connect(lambda cid=camera_id: self._on_canvas_roi_trashed(cid))
+        viewport.expand_toggled.connect(self.toggle_expand_camera)
         if self._roi_active:
             viewport.canvas.set_roi_visible(True)
 
-        aspect_container = AspectRatioContainer(viewport, aspect_ratio=aspect_ratio, parent=self)
+        aspect_container = AspectRatioContainer(viewport, aspect_ratio=aspect_ratio, parent=self._grid_stage)
         self._containers[camera_id] = aspect_container
         self.grid_layout.addWidget(aspect_container, row, col)
         self._update_aoi_controls()
         return aspect_container
+
+    @property
+    def expanded_camera_id(self) -> Optional[str]:
+        """Return the camera_id currently expanded to fill the 2x2 grid, or None."""
+        return self._expanded_camera_id
+
+    def expand_camera(self, camera_id: str) -> bool:
+        """Expand the selected camera viewport over the 2x2 grid while other views keep rendering underneath."""
+        if camera_id not in self._viewports or camera_id not in self._containers:
+            return False
+        if self._expanded_camera_id == camera_id:
+            return True
+        if self._expanded_camera_id is not None:
+            self.collapse_camera()
+
+        viewport = self._viewports[camera_id]
+        orig_container = self._containers[camera_id]
+
+        self._expanded_camera_id = camera_id
+        self._grid_stage.expanded_container.aspect_ratio = orig_container.aspect_ratio
+        self._grid_stage.expanded_container.set_child(viewport)
+        viewport.set_expanded(True)
+
+        self._grid_stage.expanded_overlay.show()
+        self._grid_stage.sync_overlay_geometry()
+        viewport.canvas.update()
+        return True
+
+    def collapse_camera(self) -> bool:
+        """Restore the expanded camera viewport back into its 2x2 grid cell."""
+        if self._expanded_camera_id is None:
+            return False
+
+        cam_id = self._expanded_camera_id
+        self._expanded_camera_id = None
+
+        viewport = self._viewports.get(cam_id)
+        orig_container = self._containers.get(cam_id)
+
+        self._grid_stage.expanded_container.child = None
+        self._grid_stage.expanded_overlay.hide()
+
+        if viewport is not None:
+            viewport.set_expanded(False)
+            if orig_container is not None:
+                orig_container.set_child(viewport)
+            viewport.canvas.update()
+        return True
+
+    def toggle_expand_camera(self, camera_id: str):
+        """Toggle expanded full-grid view for the given camera."""
+        if self._expanded_camera_id == camera_id:
+            self.collapse_camera()
+        else:
+            self.expand_camera(camera_id)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent):
+        if event.key() == QtCore.Qt.Key.Key_Escape and self._expanded_camera_id is not None:
+            self.collapse_camera()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def add_current_aoi(self) -> int:
         """Append each camera's current pink bounding box and frame index to its numpy staging buffer."""
@@ -1530,6 +1751,8 @@ class VideoGridDock(QtWidgets.QDockWidget):
         worker = VideoSeekerWorker(unique_id=camera_id, video_path=video_path, toas=toas, fps=fps, parent=self)
         if worker.aspect_ratio > 0.1:
             aspect_container.set_aspect_ratio(worker.aspect_ratio)
+            if self._expanded_camera_id == camera_id:
+                self._grid_stage.expanded_container.set_aspect_ratio(worker.aspect_ratio)
 
         # Pass true video resolution to canvas for pixel-perfect overlay alignment
         if worker._orig_width > 0 and worker._orig_height > 0:

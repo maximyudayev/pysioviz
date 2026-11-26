@@ -10,6 +10,7 @@ import zarr
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
 
+from pysioviz.qt.pipeline_overlays import FrameOverlayData
 from pysioviz.qt.playback_engine import PlaybackEngine
 from pysioviz.qt.widgets.egocentric_video_dock import EgocentricVideoDock
 from pysioviz.qt.widgets.video_grid_dock import CameraViewportWidget, VideoCanvasWidget, VideoGridDock
@@ -446,6 +447,122 @@ class TestVideoGridAOI(unittest.TestCase):
             self.app.processEvents()
             self.assertGreaterEqual(dock.ego_canvas.y(), dock.top_bar.height())
             self.assertFalse(dock.top_bar.geometry().intersects(dock.ego_canvas.geometry()))
+        finally:
+            dock.close()
+
+    def test_expand_camera_fills_grid_preserves_overlays_aoi_and_renders_underneath(self):
+        dock, viewports = self._make_grid_with_4_cameras()
+        try:
+            vp0 = viewports[0]
+            vp1 = viewports[1]
+            self.assertIsNone(dock.expanded_camera_id)
+            for vp in viewports:
+                self.assertTrue(vp.expand_btn.isVisible())
+                self.assertFalse(vp.is_expanded())
+
+            # Attach overlays and mask to minimized view 0 before expanding
+            overlay = FrameOverlayData(
+                cam_id=vp0.camera_id,
+                frame_idx=100,
+                t_mid_sec=10.0,
+                subj_present=True,
+                bbox_xyxy=(200.0, 120.0, 720.0, 880.0),
+                reid_cosine_sim=0.91,
+                keypoints_2d=np.array([[450.0, 220.0]] * 17, dtype=np.float32),
+                keypoint_confs=np.ones((17,), dtype=np.float32),
+                all_detections=[{'bbox_xyxy': (180.0, 100.0, 740.0, 900.0), 'det_score': 0.96}],
+            )
+            mask_img = QtGui.QImage(32, 32, QtGui.QImage.Format.Format_Indexed8)
+            mask_img.setColorTable([QtGui.qRgba(0, 0, 0, 0), QtGui.qRgba(0, 245, 212, 90)])
+            mask_img.fill(1)
+            mask_info = (mask_img, 200.0, 120.0, 520.0)
+
+            img0 = QtGui.QImage(640, 360, QtGui.QImage.Format.Format_RGB888)
+            img0.fill(QtGui.QColor(24, 32, 48))
+            vp0.set_frame(frame_id=100, toa_s=10.0, image=img0, overlay_data=overlay, mask_info=mask_info)
+
+            # Activate AOI seed box on minimized view before expanding
+            dock.set_roi_active(True)
+            initial_roi = (250.0, 180.0, 850.0, 780.0)
+            vp0.canvas.set_roi_bbox(initial_roi)
+            self.app.processEvents()
+
+            minimized_width = vp0.width()
+            minimized_canvas_width = vp0.canvas.width()
+            minimized_trash_rect = vp0.canvas._get_roi_trash_rect()
+            self.assertIsNotNone(minimized_trash_rect)
+
+            # Click the expand icon on camera 0
+            vp0.expand_btn.click()
+            self.app.processEvents()
+
+            self.assertEqual(dock.expanded_camera_id, vp0.camera_id)
+            self.assertTrue(vp0.is_expanded())
+            self.assertTrue(dock._grid_stage.expanded_overlay.isVisible())
+            self.assertGreater(vp0.width(), minimized_width * 1.5)
+            self.assertGreater(vp0.canvas.width(), minimized_canvas_width * 1.5)
+            # Expanded overlay covers the full 2x2 grid stage
+            self.assertEqual(dock._grid_stage.expanded_overlay.geometry(), dock._grid_stage.rect())
+
+            # Overlays & mask are still attached and render cleanly in expanded view
+            self.assertIs(vp0.canvas._current_overlay, overlay)
+            self.assertIs(vp0.canvas._mask_info, mask_info)
+            self.assertTrue(vp0.target_badge.isVisible())
+            rendered = QtGui.QPixmap(vp0.canvas.size())
+            vp0.canvas.render(rendered)
+            self.assertFalse(rendered.isNull())
+
+            # AOI box is preserved in video coordinates and scaled in GUI canvas coordinates
+            self.assertTrue(vp0.canvas.is_roi_visible())
+            self.assertEqual(vp0.canvas.get_roi_bbox(), initial_roi)
+            expanded_trash_rect = vp0.canvas._get_roi_trash_rect()
+            self.assertIsNotNone(expanded_trash_rect)
+            self.assertGreater(expanded_trash_rect.center().x(), minimized_trash_rect.center().x())
+
+            # Drag the left edge of the AOI box while expanded and verify coordinates update
+            x1, y1, x2, y2 = initial_roi
+            start_pt = self._video_to_canvas_point(vp0.canvas, x1, 0.5 * (y1 + y2))
+            end_pt = self._video_to_canvas_point(vp0.canvas, x1 + 120.0, 0.5 * (y1 + y2))
+            QtTest.QTest.mousePress(vp0.canvas, QtCore.Qt.MouseButton.LeftButton, pos=start_pt)
+            QtTest.QTest.mouseMove(vp0.canvas, pos=end_pt)
+            QtTest.QTest.mouseRelease(vp0.canvas, QtCore.Qt.MouseButton.LeftButton, pos=end_pt)
+            self.app.processEvents()
+
+            updated_roi = vp0.canvas.get_roi_bbox()
+            self.assertIsNotNone(updated_roi)
+            self.assertGreater(updated_roi[0], x1 + 80.0)
+
+            # Other cameras remain active and continue receiving frames underneath the expanded overlay
+            img1 = QtGui.QImage(640, 360, QtGui.QImage.Format.Format_RGB888)
+            img1.fill(QtGui.QColor(48, 24, 32))
+            vp1.set_frame(frame_id=222, toa_s=15.0, image=img1)
+            self.assertEqual(vp1.current_frame_id, 222)
+            self.assertTrue(vp1.isVisible())
+
+            # Resizing the dock while expanded keeps the overlay synced to the grid stage
+            dock.resize(1040, 720)
+            self.app.processEvents()
+            self.assertEqual(dock._grid_stage.expanded_overlay.geometry(), dock._grid_stage.rect())
+
+            # Click expand icon again to restore 2x2 grid view
+            vp0.expand_btn.click()
+            self.app.processEvents()
+
+            self.assertIsNone(dock.expanded_camera_id)
+            self.assertFalse(vp0.is_expanded())
+            self.assertFalse(dock._grid_stage.expanded_overlay.isVisible())
+            self.assertIs(vp0.parentWidget(), dock._containers[vp0.camera_id])
+            # Updated AOI box from expanded view persists in minimized view
+            self.assertEqual(vp0.canvas.get_roi_bbox(), updated_roi)
+
+            # Expand again and verify Escape collapses back to grid
+            vp1.expand_btn.click()
+            self.app.processEvents()
+            self.assertEqual(dock.expanded_camera_id, vp1.camera_id)
+            QtTest.QTest.keyClick(dock, QtCore.Qt.Key.Key_Escape)
+            self.app.processEvents()
+            self.assertIsNone(dock.expanded_camera_id)
+            self.assertFalse(vp1.is_expanded())
         finally:
             dock.close()
 
