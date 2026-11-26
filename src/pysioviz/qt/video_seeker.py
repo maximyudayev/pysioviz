@@ -27,8 +27,8 @@ class VideoSeekerWorker(QtCore.QThread):
         toas: np.ndarray,
         fps: float = 30.0,
         hwaccel: str = HwAccelEnum.D3D12VA.value,
-        prefetch_window_s: float = 2.0,
-        target_height: Optional[int] = 480,
+        prefetch_window_s: float = 5.0,
+        target_height: Optional[int] = 720,
         target_width: Optional[int] = None,
         parent: Optional[QtCore.QObject] = None,
     ):

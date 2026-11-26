@@ -2,18 +2,23 @@
 
 import os
 from pathlib import Path
+import tempfile
+import threading
+import time
 import unittest
 import numpy as np
+import zarr
 
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-from PyQt6 import QtGui, QtWidgets
+from PyQt6 import QtCore, QtGui, QtWidgets
 
 from pysioviz.qt.pipeline_overlays import (
     DEFAULT_CAMERA_IDS,
     FrameOverlayData,
     PipelineOverlayManager,
 )
-from pysioviz.qt.widgets.video_grid_dock import VideoCanvasWidget
+from pysioviz.qt.playback_engine import PlaybackEngine
+from pysioviz.qt.widgets.video_grid_dock import CameraViewportWidget, VideoCanvasWidget, VideoGridDock
 
 
 class TestPipelineOverlays(unittest.TestCase):
@@ -144,6 +149,126 @@ class TestPipelineOverlays(unittest.TestCase):
         canvas.render(target_off)
 
         self.assertNotEqual(target_on.toImage(), target_off.toImage())
+
+    def _create_synthetic_zarr_v3_masks(self, root_dir: Path, cam_id: str = '40478064', n_frames: int = 70):
+        """Create a Zarr v3 mask store with 64-frame chunks and a partial trailing chunk."""
+        zarr_path = root_dir / 'masks_and_kp2d.zarr'
+        root = zarr.open_group(store=str(zarr_path), mode='w', zarr_format=3)
+        fg_grp = root.create_group('fg_masks')
+        aff_grp = root.create_group('affine_c2i')
+
+        masks = np.zeros((n_frames, 64, 64), dtype=np.bool_)
+        for i in range(n_frames):
+            r = i % 32
+            masks[i, r : r + 8, r : r + 8] = True
+
+        fg_grp.create_array(f'cam_{cam_id}', data=masks, chunks=(64, 64, 64))
+        affines = np.zeros((n_frames, 2, 3), dtype=np.float32)
+        affines[:, 0, 0] = 2.0
+        affines[:, 1, 1] = 2.0
+        affines[:, 0, 2] = 100.0
+        affines[:, 1, 2] = 50.0
+        aff_grp.create_array(f'cam_{cam_id}', data=affines, chunks=(64, 2, 3))
+        return zarr_path, masks
+
+    def test_direct_zarr_v3_reader_and_nonblocking_async_delivery(self):
+        cam_id = '40478064'
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zarr_path, expected_masks = self._create_synthetic_zarr_v3_masks(Path(tmpdir), cam_id=cam_id, n_frames=70)
+            mgr = PipelineOverlayManager(zarr_path=zarr_path, num_prefetch_workers=2)
+            try:
+                # Direct fast-path reader must be active for Zarr v3 LocalStore
+                self.assertIn(cam_id, mgr._direct_mask_readers)
+                self.assertEqual(mgr._mask_chunk_t[cam_id], 64)
+
+                # Verify full chunk (v_idx=5) and partial trailing chunk (v_idx=69) exact pixel match
+                for v_idx in (5, 69):
+                    info = mgr.get_mask_and_bounds(cam_id, v_idx, blocking=True)
+                    self.assertIsNotNone(info)
+                    qimg, xmin, ymin, side = info
+                    self.assertEqual((qimg.width(), qimg.height()), (64, 64))
+                    self.assertAlmostEqual(xmin, 100.0)
+                    self.assertAlmostEqual(ymin, 50.0)
+                    self.assertAlmostEqual(side, 128.0)
+                    # Check pixel inside vs outside the expected True square
+                    r = v_idx % 32
+                    self.assertEqual(qimg.pixelIndex(r + 2, r + 2), 1)
+                    self.assertEqual(qimg.pixelIndex(63, 63), 0)
+
+                # Clear caches and verify non-blocking miss + async callback delivery
+                with mgr._cache_lock:
+                    mgr._mask_chunk_cache.clear()
+                    mgr._mask_qimage_cache.clear()
+
+                ready_evt = threading.Event()
+                received = []
+
+                def on_ready(c_str: str, c_start: int, c_end: int):
+                    received.append((c_str, c_start, c_end))
+                    if c_str == cam_id and c_start <= 68 < c_end:
+                        ready_evt.set()
+
+                mgr.set_mask_ready_callback(on_ready)
+                t0 = time.perf_counter()
+                miss = mgr.get_mask_and_bounds(cam_id, 68, blocking=False)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertIsNone(miss)
+                self.assertLess(elapsed_ms, 50.0)
+
+                self.assertTrue(ready_evt.wait(timeout=2.0))
+                hit = mgr.get_mask_and_bounds(cam_id, 68, blocking=False)
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit[0].pixelIndex(68 % 32 + 1, 68 % 32 + 1), 1)
+
+                # Repeat query hits L1 QImage cache cleanly without lock re-entrancy deadlock
+                l1_hit = mgr.get_mask_and_bounds(cam_id, 68, blocking=False)
+                self.assertIsNotNone(l1_hit)
+                self.assertIs(l1_hit[0], hit[0])
+            finally:
+                mgr.stop()
+
+    def test_video_grid_dock_async_mask_delivery(self):
+        cam_id = '40478064'
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zarr_path, _ = self._create_synthetic_zarr_v3_masks(Path(tmpdir), cam_id=cam_id, n_frames=70)
+            mgr = PipelineOverlayManager(zarr_path=zarr_path, num_prefetch_workers=2)
+            # Register one synthetic frame entry pointing to trailing chunk (v_idx=68)
+            mgr._frame_data[(cam_id, 68)] = FrameOverlayData(
+                cam_id=cam_id,
+                frame_idx=68,
+                t_mid_sec=2.0,
+                subj_present=True,
+                reid_cosine_sim=0.95,
+                bbox_xyxy=(100.0, 50.0, 228.0, 178.0),
+                v_idx=68,
+            )
+            mgr._cam_frames[cam_id] = np.array([68], dtype=np.int64)
+            with mgr._cache_lock:
+                mgr._mask_chunk_cache.clear()
+                mgr._mask_qimage_cache.clear()
+
+            engine = PlaybackEngine(0.0, 10.0)
+            dock = VideoGridDock(engine)
+            try:
+                vp = CameraViewportWidget(cam_id, 'Cam Test', dock)
+                dock._register_viewport(cam_id, vp, 0, 0)
+                dock.set_overlay_manager(mgr)
+
+                frame_img = QtGui.QImage(320, 180, QtGui.QImage.Format.Format_RGB888)
+                frame_img.fill(QtGui.QColor(10, 10, 10))
+                dock._on_frame_ready(cam_id, 68, 2.0, frame_img)
+
+                # Wait for queued mask_chunk_ready signal to populate viewport canvas mask
+                deadline = time.perf_counter() + 2.0
+                while vp.canvas._mask_info is None and time.perf_counter() < deadline:
+                    QtWidgets.QApplication.processEvents()
+                    time.sleep(0.01)
+
+                self.assertIsNotNone(vp.canvas._mask_info)
+                self.assertEqual(vp.canvas._mask_info[0].width(), 64)
+            finally:
+                dock.stop_all()
+                dock.close()
 
 
 if __name__ == '__main__':

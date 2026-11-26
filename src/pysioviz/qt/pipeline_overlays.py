@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import queue
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 try:
@@ -35,6 +35,64 @@ try:
     HAS_ZARR = True
 except ImportError:
     HAS_ZARR = False
+
+try:
+    import numcodecs
+    HAS_NUMCODECS = True
+except ImportError:
+    numcodecs = None  # type: ignore[assignment]
+    HAS_NUMCODECS = False
+
+
+_THREAD_LOCAL = threading.local()
+
+
+def _get_zstd_codec() -> Any:
+    """Return a thread-local numcodecs.Zstd instance for lock-free parallel decoding."""
+    codec = getattr(_THREAD_LOCAL, 'zstd_codec', None)
+    if codec is None:
+        codec = numcodecs.Zstd()
+        _THREAD_LOCAL.zstd_codec = codec
+    return codec
+
+
+@dataclass(frozen=True)
+class _DirectZarrMaskReader:
+    """Fast-path reader for Zarr v3 LocalStore mask arrays chunked along axis 0.
+
+    Bypasses Zarr v3's async-to-sync event-loop bridge so multiple worker threads can
+    read and Zstd-decompress chunks in parallel with the GIL released.
+    """
+
+    dataset_dir: Path
+    total_v: int
+    chunk_t: int
+    height: int
+    width: int
+    separator: str
+    use_zstd: bool
+
+    def read_chunk(self, chunk_idx: int) -> Optional[np.ndarray]:
+        chunk_start = chunk_idx * self.chunk_t
+        if chunk_idx < 0 or chunk_start >= self.total_v:
+            return None
+        actual_t = min(self.chunk_t, self.total_v - chunk_start)
+
+        if self.separator == '/':
+            chunk_path = self.dataset_dir / 'c' / str(chunk_idx) / '0' / '0'
+        else:
+            chunk_path = self.dataset_dir / 'c' / f'{chunk_idx}{self.separator}0{self.separator}0'
+
+        if not chunk_path.exists():
+            return None
+
+        raw = chunk_path.read_bytes()
+        buf = _get_zstd_codec().decode(raw) if self.use_zstd else raw
+        expected_bytes = self.chunk_t * self.height * self.width
+        if len(buf) != expected_bytes:
+            raise ValueError(f'Unexpected decoded chunk size {len(buf)} != {expected_bytes}')
+        arr = np.frombuffer(buf, dtype=np.uint8).reshape(self.chunk_t, self.height, self.width)
+        return arr[:actual_t] if actual_t < self.chunk_t else arr
 
 
 # Hardware camera serial IDs matching hermes-gait-analysis conventions
@@ -85,6 +143,7 @@ class PipelineOverlayManager:
         telemetry_dir: Optional[str | Path] = None,
         detections_parquet_path: Optional[str | Path] = None,
         max_mask_cache_size: int = 1024,
+        num_prefetch_workers: int = 4,
     ):
         self.parquet_path: Optional[Path] = Path(parquet_path) if parquet_path else None
         self.detections_parquet_path: Optional[Path] = (
@@ -107,9 +166,14 @@ class PipelineOverlayManager:
         # Sorted frame indices per camera for fast nearest-neighbor fallback
         self._cam_frames: Dict[str, np.ndarray] = {}
 
-        # Zarr store references
+        # Zarr store references and pre-resolved per-camera mask readers
         self._zarr_root: Optional[Any] = None
         self._dense_zarr_root: Optional[Any] = None
+        self._mask_datasets: Dict[str, Any] = {}
+        self._direct_mask_readers: Dict[str, _DirectZarrMaskReader] = {}
+        self._mask_chunk_t: Dict[str, int] = {}
+        self._mask_total_v: Dict[str, int] = {}
+        self._pose_missing_cams: Set[str] = set()
 
         # In-memory numerical caches: cam_str -> np.ndarray
         self._affines: Dict[str, np.ndarray] = {}
@@ -120,8 +184,13 @@ class PipelineOverlayManager:
         self._dense_kps: Dict[str, np.ndarray] = {}
         self._dense_confs: Dict[str, np.ndarray] = {}
 
-        # High-performance LRU mask cache: (cam_str, v_idx) -> (QImage, xmin, ymin, side)
+        # Two-level LRU mask cache:
+        # 1. Chunk cache: (cam_str, chunk_idx) -> uint8 (T, H, W) array (or None for empty sparse chunk)
+        # 2. Zero-copy QImage cache: (cam_str, v_idx) -> (QImage, xmin, ymin, side)
         self._max_mask_cache_size = max(128, max_mask_cache_size)
+        self._max_chunk_cache_entries = max(20, self._max_mask_cache_size // 64)
+        self._max_qimage_cache_size = min(256, self._max_mask_cache_size)
+        self._mask_chunk_cache: OrderedDict[Tuple[str, int], Optional[np.ndarray]] = OrderedDict()
         self._mask_qimage_cache: OrderedDict[Tuple[str, int], Tuple[QtGui.QImage, float, float, float]] = OrderedDict()
         self._cache_lock = threading.Lock()
 
@@ -135,14 +204,23 @@ class PipelineOverlayManager:
             else [0, 1]
         )
 
-        # Background asynchronous mask prefetch queue and worker thread
-        self._prefetch_queue: queue.Queue[Optional[Tuple[str, int]]] = queue.Queue(maxsize=64)
+        # Multi-threaded priority prefetch pool with per-chunk deduplication
+        self._prefetch_queue: queue.PriorityQueue[Tuple[int, int, str, int]] = queue.PriorityQueue()
+        self._queued_priority: Dict[Tuple[str, int], int] = {}
+        self._active_chunks: Set[Tuple[str, int]] = set()
+        self._prefetch_seq: int = 0
+        self._last_v_idx: Dict[str, int] = {}
+        self._mask_ready_callback: Optional[Callable[[str, int, int], None]] = None
         self._prefetch_running = True
-        self._prefetch_thread = threading.Thread(
-            target=self._run_prefetch_worker,
-            daemon=True,
-            name='OverlayMaskPrefetchWorker',
-        )
+        self._num_prefetch_workers = max(1, int(num_prefetch_workers))
+        self._prefetch_threads: List[threading.Thread] = [
+            threading.Thread(
+                target=self._run_prefetch_worker,
+                daemon=True,
+                name=f'OverlayMaskPrefetchWorker-{i}',
+            )
+            for i in range(self._num_prefetch_workers)
+        ]
 
         # Reprojection overlays from Stage 7 JSON: (cam_str, frame_idx) -> polylines
         self._reproj_polylines: Dict[Tuple[str, int], List[List[Tuple[float, float]]]] = {}
@@ -155,7 +233,9 @@ class PipelineOverlayManager:
         self.show_detections: bool = True
 
         self._load_all()
-        self._prefetch_thread.start()
+        for t in self._prefetch_threads:
+            t.start()
+        self._warm_initial_chunks()
 
     @classmethod
     def discover(cls, search_root: str | Path) -> Optional[PipelineOverlayManager]:
@@ -368,6 +448,73 @@ class PipelineOverlayManager:
         except Exception as e:
             print(f'[PipelineOverlayManager] Error loading detections parquet {self.detections_parquet_path}: {e}', flush=True)
 
+    def _build_direct_mask_reader(self, cam_str: str, mask_ds: Any) -> Optional[_DirectZarrMaskReader]:
+        """Inspect Zarr v3 mask metadata and build a direct Zstd/raw reader when safe."""
+        if self.zarr_path is None or not self.zarr_path.is_dir():
+            return None
+
+        metadata = getattr(mask_ds, 'metadata', None)
+        if getattr(metadata, 'zarr_format', None) != 3:
+            return None
+        if getattr(mask_ds, 'shards', None) is not None:
+            return None
+        if getattr(metadata, 'storage_transformers', ()):
+            return None
+        if mask_ds.ndim != 3 or len(mask_ds.chunks) != 3:
+            return None
+
+        total_v, h, w = (int(x) for x in mask_ds.shape)
+        chunk_t, chunk_h, chunk_w = (int(x) for x in mask_ds.chunks)
+        if chunk_t <= 0 or chunk_h != h or chunk_w != w:
+            return None
+        if mask_ds.dtype not in (np.dtype(np.bool_), np.dtype(np.uint8)):
+            return None
+        if bool(getattr(metadata, 'fill_value', 0)):
+            return None
+
+        cke = getattr(metadata, 'chunk_key_encoding', None)
+        separator = getattr(cke, 'separator', '/')
+        if type(cke).__name__ != 'DefaultChunkKeyEncoding' or separator not in ('/', '.'):
+            return None
+
+        codecs = tuple(getattr(metadata, 'codecs', ()))
+        codec_names = tuple(type(c).__name__ for c in codecs)
+        if codec_names == ('BytesCodec',):
+            use_zstd = False
+        elif codec_names == ('BytesCodec', 'ZstdCodec') and HAS_NUMCODECS:
+            use_zstd = True
+        else:
+            return None
+
+        dataset_dir = self.zarr_path / 'fg_masks' / f'cam_{cam_str}'
+        if not dataset_dir.is_dir():
+            return None
+
+        return _DirectZarrMaskReader(
+            dataset_dir=dataset_dir,
+            total_v=total_v,
+            chunk_t=chunk_t,
+            height=h,
+            width=w,
+            separator=separator,
+            use_zstd=use_zstd,
+        )
+
+    def _register_mask_dataset(self, cam_str: str, mask_ds: Any):
+        """Cache Zarr mask dataset handle, chunk size, and optional direct reader."""
+        self._mask_datasets[cam_str] = mask_ds
+        total_v = int(mask_ds.shape[0])
+        chunk_t = max(1, int(mask_ds.chunks[0])) if mask_ds.chunks else 64
+        self._mask_total_v[cam_str] = total_v
+        self._mask_chunk_t[cam_str] = chunk_t
+        self._max_chunk_cache_entries = max(
+            20,
+            (self._max_mask_cache_size + chunk_t - 1) // chunk_t,
+        )
+        direct_reader = self._build_direct_mask_reader(cam_str, mask_ds)
+        if direct_reader is not None:
+            self._direct_mask_readers[cam_str] = direct_reader
+
     def _open_zarr(self):
         """Open masks_and_kp2d.zarr and optional dense_observations.zarr in read-only mode and preload arrays."""
         if not HAS_ZARR:
@@ -391,9 +538,9 @@ class PipelineOverlayManager:
                     kp_all_path = f'kp2d_all/cam_{cam_str}'
                     if kp_all_path in self._zarr_root:
                         self._kp2d_all[cam_str] = np.asarray(self._zarr_root[kp_all_path], dtype=np.float32)
-                    reid_emb_path = f'reid_emb/cam_{cam_str}'
-                    if reid_emb_path in self._zarr_root:
-                        self._reid_emb[cam_str] = np.asarray(self._zarr_root[reid_emb_path], dtype=np.float16)
+                    mask_path = f'fg_masks/cam_{cam_str}'
+                    if mask_path in self._zarr_root:
+                        self._register_mask_dataset(cam_str, self._zarr_root[mask_path])
             except Exception as e:
                 print(f'[PipelineOverlayManager] Error opening Zarr {self.zarr_path}: {e}', flush=True)
 
@@ -475,7 +622,7 @@ class PipelineOverlayManager:
                 entry.keypoints_2d = mono_arr[entry.v_idx]
                 if cam_str in self._mono_confs:
                     entry.keypoint_confs = self._mono_confs[cam_str][entry.v_idx]
-        elif self._dense_zarr_root is not None and entry.v_idx is not None:
+        elif cam_str not in self._pose_missing_cams and self._dense_zarr_root is not None and entry.v_idx is not None:
             kp_path = f'kp2d_full/cam_{cam_str}'
             conf_path = f'kp2d_conf/cam_{cam_str}'
             if kp_path in self._dense_zarr_root:
@@ -487,7 +634,9 @@ class PipelineOverlayManager:
                         entry.keypoint_confs = self._dense_confs[cam_str][entry.v_idx]
                 except Exception:
                     pass
-        elif self._zarr_root is not None and entry.v_idx is not None:
+            else:
+                self._pose_missing_cams.add(cam_str)
+        elif cam_str not in self._pose_missing_cams and self._zarr_root is not None and entry.v_idx is not None:
             kp_mono_path = f'kp2d_mono/cam_{cam_str}'
             conf_mono_path = f'kp2d_mono_conf/cam_{cam_str}'
             if kp_mono_path in self._zarr_root:
@@ -499,6 +648,8 @@ class PipelineOverlayManager:
                         entry.keypoint_confs = self._mono_confs[cam_str][entry.v_idx]
                 except Exception:
                     pass
+            else:
+                self._pose_missing_cams.add(cam_str)
 
         if entry.keypoints_2d is None and cam_str in self._kp2d_all and entry.all_detections:
             kp_all_arr = self._kp2d_all[cam_str]
@@ -511,101 +662,278 @@ class PipelineOverlayManager:
 
         return entry
 
+    def set_mask_ready_callback(self, callback: Optional[Callable[[str, int, int], None]]):
+        """Register an optional callback `(cam_str, chunk_start, chunk_end)` fired when a mask chunk loads."""
+        self._mask_ready_callback = callback
+
+    def _warm_initial_chunks(self):
+        """Pre-enqueue chunk 0 for each discovered mask camera so initial display is instant."""
+        for cam_str in list(self._mask_datasets.keys()):
+            self._enqueue_chunk_prefetch(cam_str, 0, priority=1)
+
+    def _ensure_mask_dataset(self, cam_str: str) -> Optional[Any]:
+        """Return cached Zarr mask dataset handle for `cam_str`, resolving lazily if needed."""
+        mask_ds = self._mask_datasets.get(cam_str)
+        if mask_ds is not None:
+            return mask_ds
+        if self._zarr_root is None:
+            return None
+        mask_ds_name = f'fg_masks/cam_{cam_str}'
+        if mask_ds_name not in self._zarr_root:
+            return None
+        mask_ds = self._zarr_root[mask_ds_name]
+        self._register_mask_dataset(cam_str, mask_ds)
+        return mask_ds
+
+    def _ensure_affines(self, cam_str: str) -> Optional[np.ndarray]:
+        """Return cached affine transform array for `cam_str`, loading lazily if needed."""
+        aff_arr = self._affines.get(cam_str)
+        if aff_arr is not None:
+            return aff_arr
+        if self._zarr_root is None:
+            return None
+        affine_ds_name = f'affine_c2i/cam_{cam_str}'
+        if affine_ds_name not in self._zarr_root:
+            return None
+        aff_arr = np.asarray(self._zarr_root[affine_ds_name], dtype=np.float32)
+        self._affines[cam_str] = aff_arr
+        return aff_arr
+
+    def _build_qimage_entry(
+        self,
+        cam_str: str,
+        v_idx: int,
+        chunk_arr: Optional[np.ndarray],
+        chunk_start: int,
+    ) -> Optional[Tuple[QtGui.QImage, float, float, float]]:
+        """Construct a zero-copy Format_Indexed8 QImage view backed by the cached chunk array."""
+        if chunk_arr is None or not HAS_PYQT6:
+            return None
+        local_idx = v_idx - chunk_start
+        if local_idx < 0 or local_idx >= len(chunk_arr):
+            return None
+
+        aff_arr = self._ensure_affines(cam_str)
+        if aff_arr is None or len(aff_arr) == 0:
+            return None
+
+        m = chunk_arr[local_idx]
+        if not m.flags.c_contiguous:
+            m = np.ascontiguousarray(m)
+        h, w = m.shape
+
+        # Zero-copy buffer wrap into indexed 8-bit QImage; attach backing array ref so
+        # the numpy memory stays alive even if the chunk is later evicted from LRU cache.
+        qimg = QtGui.QImage(m.data, w, h, w, QtGui.QImage.Format.Format_Indexed8)
+        qimg.setColorTable(self._mask_color_table)
+        qimg._backing_ref = m  # type: ignore[attr-defined]
+
+        affine = aff_arr[v_idx] if v_idx < len(aff_arr) else aff_arr[0]
+        scale = float(affine[0, 0])
+        xmin = float(affine[0, 2])
+        ymin = float(affine[1, 2])
+        side = scale * float(w)
+        return (qimg, xmin, ymin, side)
+
+    def _read_mask_chunk_array(self, cam_str: str, chunk_idx: int) -> Tuple[Optional[np.ndarray], int, int]:
+        """Read and decompress one native Zarr chunk without holding `_cache_lock`."""
+        direct_reader = self._direct_mask_readers.get(cam_str)
+        if direct_reader is not None:
+            chunk_start = chunk_idx * direct_reader.chunk_t
+            chunk_end = min(direct_reader.total_v, chunk_start + direct_reader.chunk_t)
+            if chunk_start >= direct_reader.total_v or chunk_idx < 0:
+                return None, chunk_start, chunk_end
+            try:
+                arr = direct_reader.read_chunk(chunk_idx)
+                return arr, chunk_start, chunk_end
+            except Exception:
+                # Fall through to standard Zarr API if direct read encounters an unexpected layout
+                pass
+
+        mask_ds = self._ensure_mask_dataset(cam_str)
+        if mask_ds is None:
+            return None, 0, 0
+        total_v = self._mask_total_v.get(cam_str, int(mask_ds.shape[0]))
+        chunk_t = self._mask_chunk_t.get(cam_str, max(1, int(mask_ds.chunks[0])))
+        chunk_start = chunk_idx * chunk_t
+        chunk_end = min(total_v, chunk_start + chunk_t)
+        if chunk_idx < 0 or chunk_start >= total_v:
+            return None, chunk_start, chunk_end
+        arr = np.asarray(mask_ds[chunk_start:chunk_end], dtype=np.uint8)
+        if not arr.flags.c_contiguous:
+            arr = np.ascontiguousarray(arr)
+        return arr, chunk_start, chunk_end
+
+    def _store_chunk_in_cache(self, cam_str: str, chunk_idx: int, chunk_arr: Optional[np.ndarray]):
+        """Insert a decoded chunk array into the chunk LRU cache under `_cache_lock`."""
+        chunk_key = (cam_str, chunk_idx)
+        evicted: List[Optional[np.ndarray]] = []
+        with self._cache_lock:
+            self._mask_chunk_cache[chunk_key] = chunk_arr
+            self._mask_chunk_cache.move_to_end(chunk_key)
+            while len(self._mask_chunk_cache) > self._max_chunk_cache_entries:
+                _, old_arr = self._mask_chunk_cache.popitem(last=False)
+                evicted.append(old_arr)
+        # Release large evicted numpy buffers outside `_cache_lock` to prevent allocator stalls
+        evicted.clear()
+
     def _load_mask_chunk(
         self,
         cam_str: str,
         v_idx: int,
     ) -> Optional[Tuple[QtGui.QImage, float, float, float]]:
-        """Synchronously load a 16-frame chunk from Zarr and populate the LRU mask cache."""
+        """Synchronously load one native-aligned Zarr chunk into the chunk cache and build `v_idx`."""
         if self._zarr_root is None or v_idx is None:
             return None
 
-        mask_ds_name = f'fg_masks/cam_{cam_str}'
-        if mask_ds_name not in self._zarr_root:
+        mask_ds = self._ensure_mask_dataset(cam_str)
+        if mask_ds is None:
             return None
 
-        try:
-            mask_ds = self._zarr_root[mask_ds_name]
-            total_v = mask_ds.shape[0]
-            if v_idx < 0 or v_idx >= total_v:
+        total_v = self._mask_total_v.get(cam_str, int(mask_ds.shape[0]))
+        if v_idx < 0 or v_idx >= total_v:
+            return None
+
+        chunk_t = self._mask_chunk_t.get(cam_str, 64)
+        chunk_idx = v_idx // chunk_t
+        chunk_key = (cam_str, chunk_idx)
+
+        with self._cache_lock:
+            if chunk_key in self._mask_chunk_cache:
+                self._mask_chunk_cache.move_to_end(chunk_key)
+                chunk_arr = self._mask_chunk_cache[chunk_key]
+                chunk_start = chunk_idx * chunk_t
+                cached_hit = True
+            else:
+                chunk_arr = None
+                chunk_start = chunk_idx * chunk_t
+                cached_hit = False
+
+        if not cached_hit:
+            try:
+                chunk_arr, chunk_start, _ = self._read_mask_chunk_array(cam_str, chunk_idx)
+                self._store_chunk_in_cache(cam_str, chunk_idx, chunk_arr)
+            except Exception:
                 return None
 
-            # Get or load affine transforms
-            if cam_str in self._affines:
-                aff_arr = self._affines[cam_str]
-            else:
-                affine_ds_name = f'affine_c2i/cam_{cam_str}'
-                if affine_ds_name not in self._zarr_root:
-                    return None
-                aff_arr = np.asarray(self._zarr_root[affine_ds_name], dtype=np.float32)
-                self._affines[cam_str] = aff_arr
-
-            # Slice 16 frames aligned to chunk boundary
-            chunk_start = (v_idx // 16) * 16
-            chunk_end = min(total_v, chunk_start + 16)
-            chunk_data = np.asarray(mask_ds[chunk_start:chunk_end], dtype=np.uint8)
-
-            result: Optional[Tuple[QtGui.QImage, float, float, float]] = None
-
+        entry = self._build_qimage_entry(cam_str, v_idx, chunk_arr, chunk_start)
+        if entry is not None:
             with self._cache_lock:
-                for idx in range(chunk_start, chunk_end):
-                    target_key = (cam_str, idx)
-                    if target_key in self._mask_qimage_cache:
-                        continue
-
-                    m = np.ascontiguousarray(chunk_data[idx - chunk_start])
-                    h, w = m.shape
-
-                    # Zero-copy buffer wrap into indexed 8-bit QImage, then copy
-                    qimg = QtGui.QImage(m.data, w, h, w, QtGui.QImage.Format.Format_Indexed8)
-                    qimg.setColorTable(self._mask_color_table)
-                    qimg_copy = qimg.copy()
-
-                    affine = aff_arr[idx] if idx < len(aff_arr) else aff_arr[0]
-                    scale = float(affine[0, 0])
-                    xmin = float(affine[0, 2])
-                    ymin = float(affine[1, 2])
-                    side = scale * float(w)
-
-                    entry = (qimg_copy, xmin, ymin, side)
-                    self._mask_qimage_cache[target_key] = entry
-                    if idx == v_idx:
-                        result = entry
-
-                # Maintain LRU capacity limit
-                while len(self._mask_qimage_cache) > self._max_mask_cache_size:
+                self._mask_qimage_cache[(cam_str, v_idx)] = entry
+                self._mask_qimage_cache.move_to_end((cam_str, v_idx))
+                while len(self._mask_qimage_cache) > self._max_qimage_cache_size:
                     self._mask_qimage_cache.popitem(last=False)
+        return entry
 
-            return result or self._mask_qimage_cache.get((cam_str, v_idx))
-        except Exception:
-            return None
+    def _enqueue_chunk_prefetch(self, cam_str: str, chunk_idx: int, priority: int = 1):
+        """Deduplicated priority enqueue of a chunk for background decoding."""
+        if not self._prefetch_running or chunk_idx < 0:
+            return
+        total_v = self._mask_total_v.get(cam_str)
+        chunk_t = self._mask_chunk_t.get(cam_str, 64)
+        if total_v is not None and (chunk_idx * chunk_t) >= total_v:
+            return
+
+        chunk_key = (cam_str, chunk_idx)
+        with self._cache_lock:
+            if chunk_key in self._mask_chunk_cache or chunk_key in self._active_chunks:
+                return
+            prev_prio = self._queued_priority.get(chunk_key)
+            if prev_prio is not None and prev_prio <= priority:
+                return
+            self._queued_priority[chunk_key] = priority
+            self._prefetch_seq += 1
+            # Demand misses (priority 0) use LIFO so the most recent scrub/seek target wins;
+            # speculative lookahead (priority >= 1) uses FIFO in playback order.
+            order_key = -self._prefetch_seq if priority == 0 else self._prefetch_seq
+
+        self._prefetch_queue.put((priority, order_key, cam_str, chunk_idx))
+
+    def _schedule_lookahead(self, cam_str: str, v_idx: int):
+        """Schedule direction-aware multi-chunk prefetch ahead of `v_idx`."""
+        chunk_t = self._mask_chunk_t.get(cam_str, 64)
+        chunk_idx = v_idx // chunk_t
+        prev_v = self._last_v_idx.get(cam_str)
+        self._last_v_idx[cam_str] = v_idx
+
+        if prev_v is not None and v_idx < prev_v:
+            # Backward scrubbing: prioritize previous chunk, then next
+            if chunk_idx > 0:
+                self._enqueue_chunk_prefetch(cam_str, chunk_idx - 1, priority=1)
+            self._enqueue_chunk_prefetch(cam_str, chunk_idx + 1, priority=2)
+        else:
+            # Forward playback (1x, 2x, 4x): prefetch 2 full chunks ahead (e.g. 128 frames)
+            self._enqueue_chunk_prefetch(cam_str, chunk_idx + 1, priority=1)
+            self._enqueue_chunk_prefetch(cam_str, chunk_idx + 2, priority=2)
 
     def _trigger_prefetch(self, cam_str: str, target_v_idx: int):
-        """Enqueue next chunk for background prefetching without blocking caller."""
-        if not self._prefetch_running:
+        """Enqueue the chunk containing `target_v_idx` for background prefetching."""
+        if not self._prefetch_running or target_v_idx < 0:
             return
-        try:
-            self._prefetch_queue.put_nowait((cam_str, target_v_idx))
-        except queue.Full:
-            pass
+        chunk_t = self._mask_chunk_t.get(cam_str, 64)
+        self._enqueue_chunk_prefetch(cam_str, target_v_idx // chunk_t, priority=1)
+
+    def prefetch_for_frame(self, cam_id: str, frame_idx: int):
+        """Proactively prefetch the mask chunk for `(cam_id, frame_idx)` before video decode finishes."""
+        if self._zarr_root is None or not self.show_masks:
+            return
+        cam_str = self._normalize_cam_id(cam_id)
+        entry = self._frame_data.get((cam_str, frame_idx))
+        if entry is None:
+            arr = self._cam_frames.get(cam_str)
+            if arr is not None and len(arr) > 0:
+                pos = int(np.searchsorted(arr, frame_idx))
+                cand_idx = None
+                if pos < len(arr) and abs(int(arr[pos]) - frame_idx) <= 2:
+                    cand_idx = int(arr[pos])
+                elif pos > 0 and abs(int(arr[pos - 1]) - frame_idx) <= 2:
+                    cand_idx = int(arr[pos - 1])
+                if cand_idx is not None:
+                    entry = self._frame_data.get((cam_str, cand_idx))
+        if entry is None or entry.v_idx is None:
+            return
+
+        v_idx = entry.v_idx
+        chunk_t = self._mask_chunk_t.get(cam_str, 64)
+        chunk_idx = v_idx // chunk_t
+        self._enqueue_chunk_prefetch(cam_str, chunk_idx, priority=0)
+        self._schedule_lookahead(cam_str, v_idx)
 
     def _run_prefetch_worker(self):
-        """Background thread pre-loading future mask chunks into LRU cache."""
+        """Background worker thread pre-loading mask chunks into the chunk LRU cache in parallel."""
         while self._prefetch_running:
             try:
-                item = self._prefetch_queue.get(timeout=0.1)
+                priority, _order_key, cam_str, chunk_idx = self._prefetch_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
 
-            if item is None or not self._prefetch_running:
+            if priority < 0 or not self._prefetch_running:
                 break
 
-            cam_str, target_v_idx = item
+            chunk_key = (cam_str, chunk_idx)
             with self._cache_lock:
-                already_cached = (cam_str, target_v_idx) in self._mask_qimage_cache
-            if not already_cached:
+                self._queued_priority.pop(chunk_key, None)
+                if chunk_key in self._mask_chunk_cache or chunk_key in self._active_chunks:
+                    continue
+                self._active_chunks.add(chunk_key)
+
+            chunk_start = 0
+            chunk_end = 0
+            loaded = False
+            try:
+                chunk_arr, chunk_start, chunk_end = self._read_mask_chunk_array(cam_str, chunk_idx)
+                if chunk_end > chunk_start:
+                    self._store_chunk_in_cache(cam_str, chunk_idx, chunk_arr)
+                    loaded = True
+            except Exception:
+                pass
+            finally:
+                with self._cache_lock:
+                    self._active_chunks.discard(chunk_key)
+
+            if loaded and self._mask_ready_callback is not None and self._prefetch_running:
                 try:
-                    self._load_mask_chunk(cam_str, target_v_idx)
+                    self._mask_ready_callback(cam_str, chunk_start, chunk_end)
                 except Exception:
                     pass
 
@@ -613,12 +941,19 @@ class PipelineOverlayManager:
         self,
         cam_id: str,
         v_idx: int,
+        blocking: bool = True,
     ) -> Optional[Tuple[QtGui.QImage, float, float, float]]:
         """Retrieve pre-built transparent QImage mask and bounding geometry for canvas rendering.
 
+        Args:
+            cam_id: Camera identifier.
+            v_idx: Sequential valid-frame index into the Zarr mask dataset.
+            blocking: If False, never blocks the calling thread on cache miss; instead enqueues
+                a high-priority background load and returns None immediately.
+
         Returns:
             Tuple of (mask_qimage, xmin, ymin, side) in full-frame image pixel space,
-            or None if mask cannot be retrieved.
+            or None if mask is not yet cached (when blocking=False) or unavailable.
         """
         if self._zarr_root is None or v_idx is None:
             return None
@@ -626,24 +961,61 @@ class PipelineOverlayManager:
         cam_str = self._normalize_cam_id(cam_id)
         cache_key = (cam_str, v_idx)
 
+        # 1. L1 cache: zero-copy QImage LRU hit
+        l1_res: Optional[Tuple[QtGui.QImage, float, float, float]] = None
         with self._cache_lock:
             if cache_key in self._mask_qimage_cache:
                 self._mask_qimage_cache.move_to_end(cache_key)
-                res = self._mask_qimage_cache[cache_key]
-                # Prefetch ahead
-                self._trigger_prefetch(cam_str, v_idx + 16)
-                return res
+                l1_res = self._mask_qimage_cache[cache_key]
+            else:
+                chunk_t = self._mask_chunk_t.get(cam_str, 64)
+                chunk_idx = v_idx // chunk_t
+                chunk_key = (cam_str, chunk_idx)
+                if chunk_key in self._mask_chunk_cache:
+                    self._mask_chunk_cache.move_to_end(chunk_key)
+                    chunk_arr = self._mask_chunk_cache[chunk_key]
+                    chunk_hit = True
+                else:
+                    chunk_arr = None
+                    chunk_hit = False
 
-        # Cache miss: load chunk synchronously
+        if l1_res is not None:
+            self._schedule_lookahead(cam_str, v_idx)
+            return l1_res
+
+        # 2. L2 cache: decoded chunk array hit -> build zero-copy QImage in ~0.006 ms
+        if chunk_hit:
+            chunk_start = chunk_idx * chunk_t
+            entry = self._build_qimage_entry(cam_str, v_idx, chunk_arr, chunk_start)
+            if entry is not None:
+                with self._cache_lock:
+                    self._mask_qimage_cache[cache_key] = entry
+                    self._mask_qimage_cache.move_to_end(cache_key)
+                    while len(self._mask_qimage_cache) > self._max_qimage_cache_size:
+                        self._mask_qimage_cache.popitem(last=False)
+            self._schedule_lookahead(cam_str, v_idx)
+            return entry
+
+        # 3. Cache miss
+        if not blocking:
+            self._enqueue_chunk_prefetch(cam_str, chunk_idx, priority=0)
+            self._schedule_lookahead(cam_str, v_idx)
+            return None
+
         res = self._load_mask_chunk(cam_str, v_idx)
-        self._trigger_prefetch(cam_str, v_idx + 16)
+        self._schedule_lookahead(cam_str, v_idx)
         return res
 
     def stop(self):
-        """Stop background prefetch worker cleanly."""
+        """Stop all background prefetch worker threads cleanly."""
         self._prefetch_running = False
-        try:
-            self._prefetch_queue.put_nowait(None)
-        except Exception:
-            pass
+        self._mask_ready_callback = None
+        for i in range(len(self._prefetch_threads)):
+            try:
+                self._prefetch_queue.put_nowait((-1, i, '', -1))
+            except Exception:
+                pass
+        for t in self._prefetch_threads:
+            if t.is_alive():
+                t.join(timeout=0.5)
 

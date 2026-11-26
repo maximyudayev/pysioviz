@@ -140,6 +140,23 @@ class VideoCanvasWidget(QtWidgets.QWidget):
         self._mask_info = mask_info
         self.update()
 
+    def set_frame_and_overlay(
+        self,
+        pixmap: QtGui.QPixmap,
+        overlay_data: Optional[FrameOverlayData] = None,
+        mask_info: Optional[Tuple[QtGui.QImage, float, float, float]] = None,
+    ):
+        """Atomically update video pixmap and overlays with a single repaint."""
+        self._pixmap = pixmap
+        self._current_overlay = overlay_data
+        self._mask_info = mask_info
+        self.update()
+
+    def set_mask(self, mask_info: Optional[Tuple[QtGui.QImage, float, float, float]] = None):
+        """Update only the foreground segmentation mask (e.g. upon async background load)."""
+        self._mask_info = mask_info
+        self.update()
+
     def set_overlay_visibility(
         self,
         show_bbox: Optional[bool] = None,
@@ -487,6 +504,8 @@ class VideoCanvasWidget(QtWidgets.QWidget):
                     side * sx,
                     side * sy,
                 )
+                # Binary segmentation mask does not benefit from expensive bilinear Indexed8 filtering
+                painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, False)
                 painter.drawImage(mask_rect, mask_qimg)
 
             # 1b. Overlay Raw Detector Bounding Boxes (detections.parquet)
@@ -1029,8 +1048,11 @@ class CameraViewportWidget(QtWidgets.QFrame):
         """Update viewport with new decoded video frame, timestamp, and computer vision overlays."""
         self.current_frame_id = int(frame_id)
         self._current_pixmap = QtGui.QPixmap.fromImage(image)
-        self.canvas.set_pixmap(self._current_pixmap)
-        self.canvas.set_overlay(overlay_data=overlay_data, mask_info=mask_info)
+        self.canvas.set_frame_and_overlay(
+            self._current_pixmap,
+            overlay_data=overlay_data,
+            mask_info=mask_info,
+        )
 
         # Update target badge status in top bar without reparsing stylesheets every frame
         if overlay_data is not None:
@@ -1065,6 +1087,8 @@ class CameraViewportWidget(QtWidgets.QFrame):
 
 class VideoGridDock(QtWidgets.QDockWidget):
     """Dockable 2x2 grid displaying synchronized feeds from four external cameras with CV overlays."""
+
+    mask_chunk_ready = QtCore.pyqtSignal(str, int, int)
 
     def __init__(
         self,
@@ -1117,6 +1141,10 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self._update_aoi_controls()
 
         self.playback_engine.time_changed.connect(self._on_time_changed)
+        self.mask_chunk_ready.connect(
+            self._on_mask_chunk_ready,
+            QtCore.Qt.ConnectionType.QueuedConnection,
+        )
 
     def _build_aoi_toolbar(self) -> QtWidgets.QWidget:
         """Construct the top bar for synchronized multi-view AOI capture and Zarr v3 export."""
@@ -1773,11 +1801,38 @@ class VideoGridDock(QtWidgets.QDockWidget):
 
     def set_overlay_manager(self, manager: Optional[PipelineOverlayManager]):
         """Attach or detach the pipeline overlay manager for real-time overlay queries."""
+        if self.overlay_manager is not None:
+            self.overlay_manager.set_mask_ready_callback(None)
         self.overlay_manager = manager
-        # Refresh current frames
+        if self.overlay_manager is not None:
+            self.overlay_manager.set_mask_ready_callback(self._emit_mask_chunk_ready)
+        # Refresh current frames and kick off mask prefetch immediately
         for cam_id, worker in self._workers.items():
             frame_id = worker.get_frame_for_toa(self.playback_engine.current_toa_s)
+            if self.overlay_manager is not None and self.overlay_manager.show_masks:
+                self.overlay_manager.prefetch_for_frame(cam_id, frame_id)
             worker.request_frame(frame_id, self.playback_engine.current_toa_s)
+
+    def _emit_mask_chunk_ready(self, cam_str: str, chunk_start: int, chunk_end: int):
+        """Thread-safe bridge from background mask prefetch workers to the Qt GUI thread."""
+        try:
+            self.mask_chunk_ready.emit(cam_str, chunk_start, chunk_end)
+        except RuntimeError:
+            # Dock may already be destroyed during shutdown
+            pass
+
+    def _on_mask_chunk_ready(self, cam_str: str, chunk_start: int, chunk_end: int):
+        """Apply a newly loaded mask chunk to any viewport currently displaying a frame in range."""
+        if self.overlay_manager is None or not self.overlay_manager.show_masks:
+            return
+        for cam_id, viewport in self._viewports.items():
+            if self.overlay_manager._normalize_cam_id(cam_id) != cam_str:
+                continue
+            ov = viewport.canvas._current_overlay
+            if ov is not None and ov.v_idx is not None and chunk_start <= ov.v_idx < chunk_end:
+                mask_info = self.overlay_manager.get_mask_and_bounds(cam_id, ov.v_idx, blocking=False)
+                if mask_info is not None:
+                    viewport.canvas.set_mask(mask_info)
 
     def set_overlay_visibility(
         self,
@@ -1800,7 +1855,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
             if show_detections is not None:
                 self.overlay_manager.show_detections = show_detections
 
-        for viewport in self._viewports.values():
+        for cam_id, viewport in self._viewports.items():
             viewport.canvas.set_overlay_visibility(
                 show_bbox=show_bbox,
                 show_mask=show_mask,
@@ -1808,6 +1863,20 @@ class VideoGridDock(QtWidgets.QDockWidget):
                 show_reid_label=show_reid_label,
                 show_detections=show_detections,
             )
+            if (
+                show_mask is True
+                and self.overlay_manager is not None
+                and viewport.canvas._mask_info is None
+                and viewport.canvas._current_overlay is not None
+                and viewport.canvas._current_overlay.v_idx is not None
+            ):
+                mask_info = self.overlay_manager.get_mask_and_bounds(
+                    cam_id,
+                    viewport.canvas._current_overlay.v_idx,
+                    blocking=False,
+                )
+                if mask_info is not None:
+                    viewport.canvas.set_mask(mask_info)
 
     def add_camera(
         self,
@@ -1848,6 +1917,8 @@ class VideoGridDock(QtWidgets.QDockWidget):
             self._editing_aoi_idx = None
         for cam_id, worker in self._workers.items():
             frame_id = worker.get_frame_for_toa(current_toa_s)
+            if self.overlay_manager is not None and self.overlay_manager.show_masks:
+                self.overlay_manager.prefetch_for_frame(cam_id, frame_id)
             worker.request_frame(frame_id, current_toa_s)
 
     def _on_frame_ready(self, cam_id: str, frame_id: int, toa_s: float, image: QtGui.QImage):
@@ -1862,7 +1933,13 @@ class VideoGridDock(QtWidgets.QDockWidget):
         if self.overlay_manager is not None:
             overlay_data = self.overlay_manager.get_overlay_data(cam_id, frame_id)
             if overlay_data is not None and overlay_data.v_idx is not None and self.overlay_manager.show_masks:
-                mask_info = self.overlay_manager.get_mask_and_bounds(cam_id, overlay_data.v_idx)
+                # Never stall the Qt GUI thread on mask disk I/O; cache misses load
+                # asynchronously in background workers and deliver via mask_chunk_ready.
+                mask_info = self.overlay_manager.get_mask_and_bounds(
+                    cam_id,
+                    overlay_data.v_idx,
+                    blocking=False,
+                )
 
         viewport.set_frame(
             frame_id=frame_id,
@@ -1878,6 +1955,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
         for worker in self._workers.values():
             worker.stop()
         if self.overlay_manager is not None:
+            self.overlay_manager.set_mask_ready_callback(None)
             self.overlay_manager.stop()
 
     def closeEvent(self, event: QtGui.QCloseEvent):
