@@ -392,6 +392,51 @@ class TestVideoGridAOI(unittest.TestCase):
         finally:
             dock.close()
 
+    def test_export_sorts_samples_by_frame_id(self):
+        dock, viewports = self._make_grid_with_4_cameras()
+        try:
+            dock.playback_engine.set_range(0.0, 100.0, 0.0)
+            img = QtGui.QImage(640, 360, QtGui.QImage.Format.Format_RGB888)
+            img.fill(QtGui.QColor(20, 20, 28))
+
+            # Add entries out of monotonic frame order: 300, 100, 200
+            entries = [
+                (300, 30.0, 310.0),
+                (100, 10.0, 110.0),
+                (200, 20.0, 210.0),
+            ]
+            dock.set_roi_active(True)
+            for base_frame, toa_s, x1_base in entries:
+                dock.playback_engine.set_time(toa_s)
+                for idx, vp in enumerate(viewports):
+                    vp.set_frame(frame_id=base_frame + idx, toa_s=toa_s, image=img)
+                    vp.canvas.set_roi_bbox((x1_base + idx, 100.0, x1_base + 300.0, 500.0))
+                dock.add_aoi_btn.click()
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out_path = Path(tmpdir) / 'sorted_aoi.zarr'
+                dock.export_aoi_zarr(out_path)
+                root = zarr.open_group(store=str(out_path), mode='r')
+
+                np.testing.assert_allclose(root['toa_s'][:], [10.0, 20.0, 30.0], atol=1e-6)
+                for idx, vp in enumerate(viewports):
+                    cam_key = f'cam_{vp.camera_id}'
+                    np.testing.assert_array_equal(
+                        root['frame_ids'][cam_key][:],
+                        [100 + idx, 200 + idx, 300 + idx],
+                    )
+                    np.testing.assert_allclose(
+                        root['bboxes'][cam_key][:, 0],
+                        [110.0 + idx, 210.0 + idx, 310.0 + idx],
+                        atol=1e-4,
+                    )
+                    np.testing.assert_array_equal(
+                        root['valid'][cam_key][:],
+                        [True, True, True],
+                    )
+        finally:
+            dock.close()
+
     def test_egocentric_top_bar_outside_video(self):
         engine = PlaybackEngine()
         dock = EgocentricVideoDock(engine)

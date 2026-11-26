@@ -1366,6 +1366,38 @@ class VideoGridDock(QtWidgets.QDockWidget):
                 f'Failed to load Zarr store:\n{e}',
             )
 
+    def _compute_aoi_export_sort_order(self) -> np.ndarray:
+        """Return a stable permutation sorting staged AOI samples by ascending frame ID."""
+        n_entries = int(self.added_aoi_count)
+        if n_entries <= 1 or not self._camera_order:
+            return np.arange(n_entries, dtype=np.intp)
+
+        # Prefer the first camera that is valid for every sample so per-camera
+        # frame-index offsets cannot skew ordering when another camera is absent.
+        for cam_id in self._camera_order:
+            frame_arr = np.asarray(self._frame_idx_buffers[cam_id], dtype=np.int64)
+            valid_arr = np.asarray(
+                self._valid_buffers.get(cam_id, np.ones((n_entries,), dtype=bool)),
+                dtype=bool,
+            )
+            if np.all(valid_arr & (frame_arr >= 0)):
+                return np.argsort(frame_arr, kind='stable')
+
+        # Fallback when every camera has at least one absent/invalid entry:
+        # sort each sample by its minimum valid frame ID across cameras.
+        max_int64 = np.iinfo(np.int64).max
+        sort_keys = np.full((n_entries,), max_int64, dtype=np.int64)
+        for cam_id in self._camera_order:
+            frame_arr = np.asarray(self._frame_idx_buffers[cam_id], dtype=np.int64)
+            valid_arr = np.asarray(
+                self._valid_buffers.get(cam_id, np.ones((n_entries,), dtype=bool)),
+                dtype=bool,
+            )
+            is_valid = valid_arr & (frame_arr >= 0)
+            sort_keys = np.where(is_valid, np.minimum(sort_keys, frame_arr), sort_keys)
+
+        return np.argsort(sort_keys, kind='stable')
+
     def export_aoi_zarr(self, output_path: str | Path) -> Path:
         """Export staged per-camera bounding boxes and frame IDs into a single Zarr v3 store."""
         if self.added_aoi_count <= 0:
@@ -1374,6 +1406,8 @@ class VideoGridDock(QtWidgets.QDockWidget):
         dest = Path(output_path)
         if dest.suffix.lower() != '.zarr':
             dest = dest.with_suffix('.zarr')
+
+        sort_order = self._compute_aoi_export_sort_order()
 
         root = zarr.open_group(store=str(dest), mode='w', zarr_format=3)
         root.attrs['camera_ids'] = list(self._camera_order)
@@ -1386,12 +1420,12 @@ class VideoGridDock(QtWidgets.QDockWidget):
 
         for cam_id in self._camera_order:
             cam_key = cam_id if cam_id.startswith('cam_') else f'cam_{cam_id}'
-            bbox_arr = np.asarray(self._bbox_buffers[cam_id], dtype=np.float32)
-            frame_arr = np.asarray(self._frame_idx_buffers[cam_id], dtype=np.int64)
+            bbox_arr = np.asarray(self._bbox_buffers[cam_id], dtype=np.float32)[sort_order]
+            frame_arr = np.asarray(self._frame_idx_buffers[cam_id], dtype=np.int64)[sort_order]
             valid_arr = np.asarray(
                 self._valid_buffers.get(cam_id, np.ones((len(frame_arr),), dtype=bool)),
                 dtype=bool,
-            )
+            )[sort_order]
 
             b_ds = bboxes_group.create_array(cam_key, data=bbox_arr)
             b_ds.attrs['camera_id'] = cam_id
@@ -1409,7 +1443,8 @@ class VideoGridDock(QtWidgets.QDockWidget):
             v_ds.attrs['camera_id'] = cam_id
 
         if len(self._toa_buffers) == self.added_aoi_count and np.all(np.isfinite(self._toa_buffers)):
-            root.create_array('toa_s', data=np.asarray(self._toa_buffers, dtype=np.float64))
+            toa_arr = np.asarray(self._toa_buffers, dtype=np.float64)[sort_order]
+            root.create_array('toa_s', data=toa_arr)
 
         return dest
 
