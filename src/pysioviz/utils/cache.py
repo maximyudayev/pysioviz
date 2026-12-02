@@ -327,7 +327,7 @@ class VideoDecoderSubprocessManager:
         width: int,
         height: int,
         buf_len: int = 60,
-        hwaccel: Optional[Union[str, HwAccelEnum]] = HwAccelEnum.D3D12VA.value,
+        hwaccel: Optional[Union[str, HwAccelEnum]] = None,
         target_height: Optional[int] = 480,
         target_width: Optional[int] = None,
     ):

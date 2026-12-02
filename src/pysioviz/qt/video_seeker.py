@@ -4,7 +4,7 @@ Interfaces on-disk video files through VideoDecoderSubprocessManager and
 SharedVideoCircularBuffer, eliminating GUI blocking and GIL contention.
 """
 
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 import threading
 import numpy as np
 import ffmpeg
@@ -26,8 +26,8 @@ class VideoSeekerWorker(QtCore.QThread):
         video_path: str,
         toas: np.ndarray,
         fps: float = 30.0,
-        hwaccel: str = HwAccelEnum.D3D12VA.value,
-        prefetch_window_s: float = 5.0,
+        hwaccel: Optional[Union[str, HwAccelEnum]] = None,
+        prefetch_window_s: float = 2.0,
         target_height: Optional[int] = 720,
         target_width: Optional[int] = None,
         parent: Optional[QtCore.QObject] = None,

@@ -1,6 +1,9 @@
 [build-system]
-requires = ["setuptools"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pysioviz"]
 
 [project]
 name = "pysioviz"
@@ -46,12 +49,13 @@ dependencies = [
   "pyserial",
   "openpyxl",
   "orjson",
-  "PyQt6",
   "pyqtgraph",
-  "PyOpenGL",
   "pyarrow",
   "zarr",
 ]
+
+[project.optional-dependencies]
+local = ["PyQt6", "PyOpenGL"]
 
 [project.scripts]
 pysioviz = "pysioviz.main:main"
@@ -63,6 +67,11 @@ Repository = "https://github.com/maximyudayev/pysioviz.git"
 Issues = "https://github.com/maximyudayev/pysioviz/issues"
 Changelog = "https://github.com/maximyudayev/pysioviz/blob/main/CHANGELOG.md"
 
+[tool.uv]
+environments = [
+  "sys_platform == 'win32' and platform_machine == 'AMD64' and python_version >= '3.12'",
+  "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.12'",
+]
 
 [tool.ruff]
 indent-width = 4

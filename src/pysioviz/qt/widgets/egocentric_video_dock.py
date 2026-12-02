@@ -20,10 +20,12 @@ class EgocentricVideoDock(QtWidgets.QDockWidget):
         self,
         playback_engine: PlaybackEngine,
         parent: Optional[QtWidgets.QWidget] = None,
+        hwaccel: Optional[str] = None,
     ):
         super().__init__('First-Person Feed', parent)
         self.setObjectName('EgocentricVideoDock')
         self.playback_engine = playback_engine
+        self.hwaccel: Optional[str] = hwaccel
         self.setAllowedAreas(
             QtCore.Qt.DockWidgetArea.LeftDockWidgetArea
             | QtCore.Qt.DockWidgetArea.RightDockWidgetArea
@@ -134,6 +136,7 @@ class EgocentricVideoDock(QtWidgets.QDockWidget):
             video_path=video_path,
             toas=toas,
             fps=fps,
+            hwaccel=self.hwaccel,
             parent=self,
         )
         if self._ego_worker.aspect_ratio > 0.1:

@@ -49,6 +49,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         pipeline_dir: Optional[str] = None,
         overlay_parquet: Optional[str] = None,
         overlay_zarr: Optional[str] = None,
+        hwaccel: Optional[str] = None,
         parent: Optional[QtWidgets.QWidget] = None,
     ):
         super().__init__(parent)
@@ -58,6 +59,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.pipeline_dir: Optional[str] = pipeline_dir
         self.overlay_parquet: Optional[str] = overlay_parquet
         self.overlay_zarr: Optional[str] = overlay_zarr
+        self.hwaccel: Optional[str] = hwaccel
         self.overlay_manager: Optional[PipelineOverlayManager] = None
         self._confirming_exit: bool = False
 
@@ -155,11 +157,11 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.notes_dock)
 
         # 2. External Video Grid Dock (Top Center)
-        self.video_grid_dock = VideoGridDock(self.playback_engine, self)
+        self.video_grid_dock = VideoGridDock(self.playback_engine, self, hwaccel=self.hwaccel)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.video_grid_dock)
 
         # 3. Egocentric Glasses Feed Dock (Top Right - Upper)
-        self.ego_video_dock = EgocentricVideoDock(self.playback_engine, self)
+        self.ego_video_dock = EgocentricVideoDock(self.playback_engine, self, hwaccel=self.hwaccel)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.ego_video_dock)
 
         # 4. 3D Kinematic Pose Skeleton Dock (Top Right - Lower)

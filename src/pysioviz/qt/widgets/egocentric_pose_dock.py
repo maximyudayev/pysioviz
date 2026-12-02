@@ -58,10 +58,12 @@ class EgocentricPoseDock(QtWidgets.QDockWidget):
         self,
         playback_engine: PlaybackEngine,
         parent: Optional[QtWidgets.QWidget] = None,
+        hwaccel: Optional[str] = None,
     ):
         super().__init__('Egocentric & 3D Pose', parent)
         self.setObjectName('EgocentricPoseDock')
         self.playback_engine = playback_engine
+        self.hwaccel: Optional[str] = hwaccel
         self.setAllowedAreas(
             QtCore.Qt.DockWidgetArea.LeftDockWidgetArea
             | QtCore.Qt.DockWidgetArea.RightDockWidgetArea
@@ -234,7 +236,12 @@ class EgocentricPoseDock(QtWidgets.QDockWidget):
             self._ego_worker.stop()
 
         self._ego_worker = VideoSeekerWorker(
-            unique_id='glasses_ego', video_path=video_path, toas=toas, fps=fps, parent=self
+            unique_id='glasses_ego',
+            video_path=video_path,
+            toas=toas,
+            fps=fps,
+            hwaccel=self.hwaccel,
+            parent=self,
         )
         self._ego_worker.frame_ready.connect(self._on_ego_frame_ready)
         self._ego_worker.start()

@@ -1094,10 +1094,12 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self,
         playback_engine: PlaybackEngine,
         parent: Optional[QtWidgets.QWidget] = None,
+        hwaccel: Optional[str] = None,
     ):
         super().__init__('External Video Grid', parent)
         self.setObjectName('VideoGridDock')
         self.playback_engine = playback_engine
+        self.hwaccel: Optional[str] = hwaccel
         self.overlay_manager: Optional[PipelineOverlayManager] = None
 
         self.setAllowedAreas(
@@ -1892,7 +1894,14 @@ class VideoGridDock(QtWidgets.QDockWidget):
         viewport = CameraViewportWidget(camera_id, label, self)
         aspect_container = self._register_viewport(camera_id, viewport, row, col)
 
-        worker = VideoSeekerWorker(unique_id=camera_id, video_path=video_path, toas=toas, fps=fps, parent=self)
+        worker = VideoSeekerWorker(
+            unique_id=camera_id,
+            video_path=video_path,
+            toas=toas,
+            fps=fps,
+            hwaccel=self.hwaccel,
+            parent=self,
+        )
         if worker.aspect_ratio > 0.1:
             aspect_container.set_aspect_ratio(worker.aspect_ratio)
             if self._expanded_camera_id == camera_id:

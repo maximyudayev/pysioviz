@@ -27,6 +27,7 @@ except PackageNotFoundError:
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 from pysioviz.qt.main_window import PysiovizMainWindow
+from pysioviz.utils.types import HwAccelEnum
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_DIR.parents[1]
@@ -115,6 +116,13 @@ def main(argv: list[str] | None = None):
         action='store_true',
         help='Disable segmentation mask overlays by default for minimum CPU overhead',
     )
+    parser.add_argument(
+        '--hwaccel',
+        type=str,
+        choices=[e.value for e in HwAccelEnum],
+        default=None,
+        help='Optional FFmpeg hardware acceleration backend for video decoding (default: software decoding)',
+    )
     args = parser.parse_args(argv)
 
     # Native Qt PysiovizMainWindow Desktop App
@@ -136,6 +144,7 @@ def main(argv: list[str] | None = None):
         pipeline_dir=args.pipeline_dir,
         overlay_parquet=args.overlay_parquet,
         overlay_zarr=args.overlay_zarr,
+        hwaccel=args.hwaccel,
     )
 
     if args.no_masks:
