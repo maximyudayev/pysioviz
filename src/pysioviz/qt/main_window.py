@@ -186,6 +186,15 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.timeline_dock.raise_()
         self.sensor_plots_dock.hide()
 
+        # Connect Notes Editor <-> Annotation Timeline bi-directional synchronization
+        self.notes_dock.note_added.connect(self.timeline_dock.add_or_update_note)
+        self.notes_dock.note_updated.connect(self.timeline_dock.add_or_update_note)
+        self.notes_dock.note_deleted.connect(self.timeline_dock.remove_note)
+        self.notes_dock.notes_loaded.connect(self.timeline_dock.set_notes)
+        self.notes_dock.note_selected.connect(self.timeline_dock.select_note)
+        self.timeline_dock.note_timing_changed.connect(self.notes_dock.update_note_timing)
+        self.timeline_dock.note_selected.connect(self.notes_dock.select_note_by_id)
+
     def _create_menus_and_toolbars(self):
         menubar = self.menuBar()
 
@@ -217,6 +226,16 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         load_ann_action.setShortcut('Ctrl+L')
         load_ann_action.triggered.connect(self.timeline_dock._on_load_hdf5)
         file_menu.addAction(load_ann_action)
+
+        file_menu.addSeparator()
+
+        export_notes_action = QtGui.QAction('Export Notes JSON...', self)
+        export_notes_action.triggered.connect(self.notes_dock._on_export_notes)
+        file_menu.addAction(export_notes_action)
+
+        load_notes_action = QtGui.QAction('Load Notes JSON...', self)
+        load_notes_action.triggered.connect(self.notes_dock._on_load_notes)
+        file_menu.addAction(load_notes_action)
 
         file_menu.addSeparator()
 

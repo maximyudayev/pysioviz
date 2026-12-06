@@ -1,3 +1,4 @@
+import math as _math
 import time as _time
 import sys as _sys
 from datetime import datetime, timezone
@@ -131,8 +132,13 @@ def format_relative_time(delta_s: float) -> str:
         delta_s (float): Elapsed seconds relative to experiment start.
 
     Returns:
-        str: Formatted string in HH:MM:SS.mmm format.
+        str: Formatted string in HH:MM:SS.mmm format (or '-inf'/'inf'/'NaN' for non-finite values).
     """
+    if _math.isnan(delta_s):
+        return 'NaN'
+    if _math.isinf(delta_s):
+        return '-inf' if delta_s < 0 else 'inf'
+
     if delta_s < 0:
         sign = '-'
         delta_s = abs(delta_s)
