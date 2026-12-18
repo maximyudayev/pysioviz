@@ -1,8 +1,4 @@
-"""Interactive graphical user interface for HERMES data annotation and visualization.
-
-Usage:
-    uv run -m pysioviz -p <path_to_hermes_data_folder>
-"""
+"""Interactive graphical user interface for HERMES data annotation and visualization."""
 
 from __future__ import annotations
 
@@ -73,16 +69,18 @@ def _install_sigint_handler(window: PysiovizMainWindow) -> QtCore.QTimer:
     return timer
 
 
-def main(argv: list[str] | None = None):
-    # Decouple from python.exe so Windows taskbar shows custom icon
-    if sys.platform == 'win32':
-        try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                f'kuleuven.emedia.pysioviz.v{__version__.replace(".", "_")}'
-            )
-        except (AttributeError, OSError):
-            pass
+def _positive_int(value: str) -> int:
+    """Parse a strictly positive integer CLI argument."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'invalid integer value: {value!r}') from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f'must be a positive integer, got {value}')
+    return parsed
 
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='PysioViz - Native Qt Desktop Multimodal Replay & Annotation Environment'
     )
@@ -123,7 +121,26 @@ def main(argv: list[str] | None = None):
         default=None,
         help='Optional FFmpeg hardware acceleration backend for video decoding (default: software decoding)',
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        '--target-height',
+        type=_positive_int,
+        default=720,
+        help='Desired decoded video target height in pixels (default: 720)',
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None):
+    # Decouple from python.exe so Windows taskbar shows custom icon
+    if sys.platform == 'win32':
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                f'kuleuven.emedia.pysioviz.v{__version__.replace(".", "_")}'
+            )
+        except (AttributeError, OSError):
+            pass
+
+    args = _build_parser().parse_args(argv)
 
     # Native Qt PysiovizMainWindow Desktop App
     # Enable High DPI scaling
@@ -145,6 +162,7 @@ def main(argv: list[str] | None = None):
         overlay_parquet=args.overlay_parquet,
         overlay_zarr=args.overlay_zarr,
         hwaccel=args.hwaccel,
+        target_height=args.target_height,
     )
 
     if args.no_masks:
@@ -160,7 +178,7 @@ def main(argv: list[str] | None = None):
     # React to OS theme changes
     app.styleHints().colorSchemeChanged.connect(lambda _: _update_icons(app, window))
 
-    window.show()
+    window.showMaximized()
 
     # Route terminal Ctrl+C (SIGINT) through window.close() so unsaved-progress confirmation runs
     _sigint_timer = _install_sigint_handler(window)  # noqa: F841

@@ -1095,11 +1095,13 @@ class VideoGridDock(QtWidgets.QDockWidget):
         playback_engine: PlaybackEngine,
         parent: Optional[QtWidgets.QWidget] = None,
         hwaccel: Optional[str] = None,
+        target_height: Optional[int] = 720,
     ):
         super().__init__('External Video Grid', parent)
         self.setObjectName('VideoGridDock')
         self.playback_engine = playback_engine
         self.hwaccel: Optional[str] = hwaccel
+        self.target_height: Optional[int] = target_height
         self.overlay_manager: Optional[PipelineOverlayManager] = None
 
         self.setAllowedAreas(
@@ -1900,6 +1902,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
             toas=toas,
             fps=fps,
             hwaccel=self.hwaccel,
+            target_height=self.target_height,
             parent=self,
         )
         if worker.aspect_ratio > 0.1:

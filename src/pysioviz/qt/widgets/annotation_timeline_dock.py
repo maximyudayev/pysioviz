@@ -8,7 +8,7 @@ mask selection & deletion, horizontal-only zooming, and relative time axis.
 from dataclasses import dataclass
 import math
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 import h5py
 
@@ -21,11 +21,64 @@ from pysioviz.utils.time_utils import format_relative_time
 
 
 # ==============================================================================
-# SCRUBBER SNAPPING CONFIGURATION
-# Tune this threshold (in seconds) to adjust how close a dragged edge must be
-# to snap magnetically to the playback scrubber line.
+# SCRUBBER & NEIGHBOR-EDGE SNAPPING CONFIGURATION
+# Tune this threshold (in seconds) to adjust how close a dragged edge or window
+# must be to snap magnetically to the playback scrubber line or neighboring edges.
 # ==============================================================================
 SCRUBBER_SNAP_THRESHOLD_S: float = 0.1  # In seconds (e.g. 0.25, 0.5, 1.0)
+
+
+def _find_closest_snap(
+    value: float,
+    targets: List[float],
+    threshold_s: float,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+) -> Optional[Tuple[float, float]]:
+    """Return `(snapped_value, distance)` for the nearest valid target within `threshold_s`."""
+    if threshold_s <= 0.0:
+        return None
+    best_target: Optional[float] = None
+    best_dist = float('inf')
+    for target in targets:
+        if not math.isfinite(target):
+            continue
+        if min_val is not None and target < min_val:
+            continue
+        if max_val is not None and target > max_val:
+            continue
+        dist = abs(value - target)
+        if dist <= threshold_s and dist < best_dist:
+            best_dist = dist
+            best_target = target
+    if best_target is None:
+        return None
+    return best_target, best_dist
+
+
+def _snap_window_bounds(
+    start_rel_s: float,
+    dur_s: float,
+    targets: List[float],
+    threshold_s: float,
+    max_total_dur: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Snap either end of a translated window to the nearest target while preserving duration."""
+    end_rel_s = start_rel_s + dur_s
+    has_cap = max_total_dur is not None and max_total_dur > 0.0
+    max_start = max(0.0, max_total_dur - dur_s) if has_cap else None
+    max_end = max_total_dur if has_cap else None
+
+    start_snap = _find_closest_snap(start_rel_s, targets, threshold_s, min_val=0.0, max_val=max_start)
+    end_snap = _find_closest_snap(end_rel_s, targets, threshold_s, min_val=dur_s, max_val=max_end)
+
+    if start_snap is not None and (end_snap is None or start_snap[1] <= end_snap[1]):
+        snapped_start = start_snap[0]
+        return snapped_start, snapped_start + dur_s
+    if end_snap is not None:
+        snapped_end = end_snap[0]
+        return snapped_end - dur_s, snapped_end
+    return start_rel_s, end_rel_s
 
 TIMELINE_Y_MIN: float = -0.5
 TIMELINE_Y_MAX: float = 2.5
@@ -98,6 +151,7 @@ class ActivityMaskItem(pg.GraphicsObject):
         row: int = 0,
         color: str = '#38bdf8',
         scrubber_getter: Optional[Callable[[], float]] = None,
+        snap_targets_getter: Optional[Callable[['ActivityMaskItem'], List[float]]] = None,
         snap_threshold_s: float = SCRUBBER_SNAP_THRESHOLD_S,
         parent: Optional[QtCore.QObject] = None,
     ):
@@ -108,6 +162,7 @@ class ActivityMaskItem(pg.GraphicsObject):
         self.row = max(0, min(2, int(row)))
         self.color = QtGui.QColor(color)
         self.scrubber_getter = scrubber_getter
+        self.snap_targets_getter = snap_targets_getter
         self.snap_threshold_s = float(snap_threshold_s)
         self.is_active = False  # True when double-clicked for dragging
         self.is_selected = False  # True when selected for inspection
@@ -185,32 +240,55 @@ class ActivityMaskItem(pg.GraphicsObject):
         else:
             super().mouseDoubleClickEvent(ev)
 
+    def _collect_snap_targets(self) -> List[float]:
+        """Collect scrubber and neighboring annotation edge positions in relative seconds."""
+        targets: List[float] = []
+        if self.scrubber_getter is not None:
+            targets.append(float(self.scrubber_getter()))
+        if self.snap_targets_getter is not None:
+            targets.extend(self.snap_targets_getter(self))
+        return targets
+
     def mouseMoveEvent(self, ev: QtWidgets.QGraphicsSceneMouseEvent):
         if self.is_active and self._drag_mode is not None and self._drag_start_pos is not None:
             delta = ev.pos() - self._drag_start_pos
             self.prepareGeometryChange()
+            targets = self._collect_snap_targets()
             if self._drag_mode == 'move':
                 dx = delta.x()
                 dy = delta.y()
-                self.start_rel_s = max(0.0, self._orig_start + dx)
-                self.end_rel_s = max(self.start_rel_s + 0.1, self._orig_end + dx)
+                dur = max(0.1, self._orig_end - self._orig_start)
+                raw_start = max(0.0, self._orig_start + dx)
+                self.start_rel_s, self.end_rel_s = _snap_window_bounds(
+                    raw_start,
+                    dur,
+                    targets,
+                    self.snap_threshold_s,
+                )
                 new_row = round(self._orig_row + dy)
                 self.row = max(0, min(2, new_row))
             elif self._drag_mode == 'left':
                 new_start = self._orig_start + delta.x()
-                # Magnetic snapping to playback scrubber line
-                if self.scrubber_getter is not None and self.snap_threshold_s > 0:
-                    scrubber_pos = self.scrubber_getter()
-                    if abs(new_start - scrubber_pos) <= self.snap_threshold_s and scrubber_pos < self.end_rel_s:
-                        new_start = scrubber_pos
+                snap = _find_closest_snap(
+                    new_start,
+                    targets,
+                    self.snap_threshold_s,
+                    min_val=0.0,
+                    max_val=self.end_rel_s - 0.1,
+                )
+                if snap is not None:
+                    new_start = snap[0]
                 self.start_rel_s = min(max(0.0, new_start), self.end_rel_s - 0.1)
             elif self._drag_mode == 'right':
                 new_end = self._orig_end + delta.x()
-                # Magnetic snapping to playback scrubber line
-                if self.scrubber_getter is not None and self.snap_threshold_s > 0:
-                    scrubber_pos = self.scrubber_getter()
-                    if abs(new_end - scrubber_pos) <= self.snap_threshold_s and scrubber_pos > self.start_rel_s:
-                        new_end = scrubber_pos
+                snap = _find_closest_snap(
+                    new_end,
+                    targets,
+                    self.snap_threshold_s,
+                    min_val=self.start_rel_s + 0.1,
+                )
+                if snap is not None:
+                    new_end = snap[0]
                 self.end_rel_s = max(new_end, self.start_rel_s + 0.1)
             self.update()
             self.sigChanged.emit(self)
@@ -302,6 +380,9 @@ class NoteSpanItem(pg.GraphicsObject):
         tag: str = '',
         text: str = '',
         duration_getter: Optional[Callable[[], float]] = None,
+        scrubber_getter: Optional[Callable[[], float]] = None,
+        snap_targets_getter: Optional[Callable[[str], List[float]]] = None,
+        snap_threshold_s: float = SCRUBBER_SNAP_THRESHOLD_S,
     ):
         super().__init__()
         self.note_id = note_id
@@ -310,6 +391,9 @@ class NoteSpanItem(pg.GraphicsObject):
         self.tag = tag
         self.text = text
         self.duration_getter = duration_getter
+        self.scrubber_getter = scrubber_getter
+        self.snap_targets_getter = snap_targets_getter
+        self.snap_threshold_s = float(snap_threshold_s)
         self.is_selected = False
         self.is_active = False
 
@@ -356,16 +440,30 @@ class NoteSpanItem(pg.GraphicsObject):
         else:
             ev.ignore()
 
+    def _collect_snap_targets(self) -> List[float]:
+        """Collect scrubber and neighboring note edge positions in relative seconds."""
+        targets: List[float] = []
+        if self.scrubber_getter is not None:
+            targets.append(float(self.scrubber_getter()))
+        if self.snap_targets_getter is not None:
+            targets.extend(self.snap_targets_getter(self.note_id))
+        return targets
+
     def mouseMoveEvent(self, ev: QtWidgets.QGraphicsSceneMouseEvent):
         if self._is_dragging and self.is_active and self.end_rel_s is not None:
             dx = float(ev.pos().x()) - self._drag_start_x
             dur = max(NOTE_MIN_WINDOW_S, self._orig_end - self._orig_start)
             new_start = max(0.0, self._orig_start + dx)
-            if self.duration_getter is not None:
-                max_dur = self.duration_getter()
-                if max_dur > 0.0:
-                    new_start = min(new_start, max(0.0, max_dur - dur))
-            new_end = new_start + dur
+            max_dur = self.duration_getter() if self.duration_getter is not None else 0.0
+            if max_dur > 0.0:
+                new_start = min(new_start, max(0.0, max_dur - dur))
+            new_start, new_end = _snap_window_bounds(
+                new_start,
+                dur,
+                self._collect_snap_targets(),
+                self.snap_threshold_s,
+                max_total_dur=max_dur if max_dur > 0.0 else None,
+            )
             self.set_span(new_start, new_end)
             self.sigMoved.emit(self.note_id, new_start, new_end)
             ev.accept()
@@ -450,6 +548,7 @@ class NoteHandleItem(pg.GraphicsObject):
         rel_s: float,
         view_box: pg.ViewBox,
         scrubber_getter: Optional[Callable[[], float]] = None,
+        snap_targets_getter: Optional[Callable[[str], List[float]]] = None,
         snap_threshold_s: float = SCRUBBER_SNAP_THRESHOLD_S,
     ):
         super().__init__()
@@ -458,6 +557,7 @@ class NoteHandleItem(pg.GraphicsObject):
         self.rel_s = float(rel_s)
         self.view_box = view_box
         self.scrubber_getter = scrubber_getter
+        self.snap_targets_getter = snap_targets_getter
         self.snap_threshold_s = float(snap_threshold_s)
 
         self.is_selected = False
@@ -540,14 +640,19 @@ class NoteHandleItem(pg.GraphicsObject):
             super().mouseDoubleClickEvent(ev)
 
     def drag_to_rel_x(self, target_rel_x: float, move_whole: bool = False):
-        """Move this handle to target_rel_x (with optional scrubber snapping) when active."""
+        """Move this handle to target_rel_x (with scrubber & neighbor snapping) when active."""
         if not self.is_active:
             return
         x = float(target_rel_x)
-        if not move_whole and self.scrubber_getter is not None and self.snap_threshold_s > 0:
-            scrubber_pos = self.scrubber_getter()
-            if abs(x - scrubber_pos) <= self.snap_threshold_s:
-                x = scrubber_pos
+        if not move_whole and self.snap_threshold_s > 0:
+            targets: List[float] = []
+            if self.scrubber_getter is not None:
+                targets.append(float(self.scrubber_getter()))
+            if self.snap_targets_getter is not None:
+                targets.extend(self.snap_targets_getter(self.note_id))
+            snap = _find_closest_snap(x, targets, self.snap_threshold_s)
+            if snap is not None:
+                x = snap[0]
         self.sigDragged.emit(self.note_id, self.role, x, move_whole)
 
     def mouseMoveEvent(self, ev: QtWidgets.QGraphicsSceneMouseEvent):
@@ -1015,6 +1120,28 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
             return f'[{tag}] {span}\n{preview}\n(Double-click triangle to drag; Shift+drag or drag span to move)'
         return f'[{tag}] {format_relative_time(start_display_rel)}\n{preview}\n(Double-click triangle to drag)'
 
+    def _get_mask_snap_targets(self, active_mask: ActivityMaskItem) -> List[float]:
+        """Return neighboring activity mask edge positions in relative seconds."""
+        targets: List[float] = []
+        for inv in self._intervals:
+            mask = inv.mask_item
+            if mask is not None and mask is not active_mask:
+                targets.append(mask.start_rel_s)
+                targets.append(mask.end_rel_s)
+        return targets
+
+    def _get_note_snap_targets(self, active_note_id: str) -> List[float]:
+        """Return neighboring note edge positions in relative seconds."""
+        targets: List[float] = []
+        for nid, ov in self._note_overlays.items():
+            if nid == active_note_id:
+                continue
+            if math.isfinite(ov.start_toa_s):
+                targets.append(ov.span_item.start_rel_s)
+            if ov.end_toa_s is not None and math.isfinite(ov.end_toa_s):
+                targets.append(ov.span_item.end_rel_s)
+        return targets
+
     def _create_note_handle(self, note_id: str, role: str, rel_s: float, tooltip: str) -> NoteHandleItem:
         handle = NoteHandleItem(
             note_id=note_id,
@@ -1022,6 +1149,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
             rel_s=rel_s,
             view_box=self.plot_widget.getViewBox(),
             scrubber_getter=lambda: float(self.scrubber_line.value()),
+            snap_targets_getter=self._get_note_snap_targets,
             snap_threshold_s=SCRUBBER_SNAP_THRESHOLD_S,
         )
         handle.setToolTip(tooltip)
@@ -1095,6 +1223,9 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
             tag=note.tag,
             text=note.text,
             duration_getter=lambda: max(0.0, self.playback_engine.max_toa_s - self.playback_engine.min_toa_s),
+            scrubber_getter=lambda: float(self.scrubber_line.value()),
+            snap_targets_getter=self._get_note_snap_targets,
+            snap_threshold_s=SCRUBBER_SNAP_THRESHOLD_S,
         )
         span_item.sigMoved.connect(self._on_note_span_moved)
         span_item.sigMoveFinished.connect(self._on_note_span_moved)
@@ -1252,7 +1383,13 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
                 new_start_rel = max(0.0, cur_start_rel + dx)
                 if max_dur > 0.0:
                     new_start_rel = min(new_start_rel, max(0.0, max_dur - dur))
-                new_end_rel = new_start_rel + dur
+                new_start_rel, new_end_rel = _snap_window_bounds(
+                    new_start_rel,
+                    dur,
+                    [float(self.scrubber_line.value()), *self._get_note_snap_targets(note_id)],
+                    SCRUBBER_SNAP_THRESHOLD_S,
+                    max_total_dur=max_dur if max_dur > 0.0 else None,
+                )
                 new_start_toa = t0 + new_start_rel
                 new_end_toa = t0 + new_end_rel
             elif role == 'start':
@@ -1361,6 +1498,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
         row: int = 0,
     ) -> ActivityInterval:
         """Create and place a track-confined ActivityMaskItem."""
+        row = max(0, min(2, int(row)))
         color_hex = self._label_colors.get(label, '#38bdf8')
         t0 = self.playback_engine.min_toa_s
         start_rel_s = max(0.0, start_toa_s - t0) if t0 > 0 else 0.0
@@ -1373,6 +1511,7 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
             row=row,
             color=color_hex,
             scrubber_getter=lambda: float(self.scrubber_line.value()),
+            snap_targets_getter=self._get_mask_snap_targets,
             snap_threshold_s=SCRUBBER_SNAP_THRESHOLD_S,
         )
         mask_item.sigSelected.connect(self._on_mask_selected)
@@ -1457,15 +1596,27 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
                 self._selected_mask = None
                 self.btn_delete_mask.setEnabled(False)
 
+                dtype_names = data.dtype.names or ()
                 for i, row_data in enumerate(data):
+                    raw_label = row_data['label']
                     label = (
-                        row_data['label'].decode('utf-8')
-                        if isinstance(row_data['label'], bytes)
-                        else str(row_data['label'])
+                        raw_label.decode('utf-8', errors='replace').rstrip('\x00')
+                        if isinstance(raw_label, (bytes, np.bytes_))
+                        else str(raw_label)
                     )
                     s = float(row_data['task_start'])
                     e = float(row_data['task_end'])
-                    r = int(row_data['row']) if 'row' in row_data.dtype.names else (i % 3)
+                    if 'track' in dtype_names:
+                        raw_track = row_data['track']
+                    elif 'row' in dtype_names:
+                        raw_track = row_data['row']
+                    else:
+                        raw_track = i % 3
+                    if isinstance(raw_track, (bytes, np.bytes_)):
+                        raw_track = raw_track.decode('utf-8', errors='replace').rstrip('\x00')
+                    if isinstance(raw_track, str):
+                        raw_track = raw_track.replace('GT ', '').strip()
+                    r = max(0, min(2, int(raw_track)))
                     self.add_activity_interval(label, s, e, row=r)
 
             self._has_unsaved_changes = False
