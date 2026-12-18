@@ -609,7 +609,7 @@ class VideoCanvasWidget(QtWidgets.QWidget):
 
             # 3. Overlay Monocular Human Pose / Skeleton
             if self.show_pose and self._current_overlay is not None:
-                # Wireframe polylines (Stage 7 reprojection)
+                # Wireframe polylines (Stage 8 reprojection)
                 if self._current_overlay.bone_polylines:
                     painter.setPen(self._REPROJ_PEN)
                     reproj_lines = []
@@ -624,7 +624,7 @@ class VideoCanvasWidget(QtWidgets.QWidget):
                     if reproj_lines:
                         painter.drawLines(reproj_lines)
 
-                # 2D Keypoints & Skeleton (Stage 3 dense / monocular)
+                # 2D Keypoints & Skeleton (Stage 4 dense / Stage 1 monocular)
                 elif self._current_overlay.keypoints_2d is not None:
                     kps = self._current_overlay.keypoints_2d
                     confs = self._current_overlay.keypoint_confs

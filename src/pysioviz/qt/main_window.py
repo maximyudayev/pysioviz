@@ -430,9 +430,14 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         )
         if file_path:
             p = Path(file_path)
+            stage_root = p.parent.parent if p.parent.name == '01_ingestion' else p.parent
+            dense_cand = stage_root / '04_landmarks' / 'dense_observations.zarr'
+            telem_cand = stage_root / '08_gui_telemetry'
             mgr = PipelineOverlayManager(
                 parquet_path=p,
                 zarr_path=p.parent / 'masks_and_kp2d.zarr' if (p.parent / 'masks_and_kp2d.zarr').exists() else None,
+                dense_zarr_path=dense_cand if dense_cand.exists() else None,
+                telemetry_dir=telem_cand if telem_cand.is_dir() else None,
             )
             if mgr and mgr._frame_data:
                 self.overlay_manager = mgr
@@ -685,9 +690,17 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         overlay_mgr: Optional[PipelineOverlayManager] = None
         if self.overlay_parquet or self.overlay_zarr or self.pipeline_dir:
             p_dir = Path(self.pipeline_dir) if self.pipeline_dir else path
+            if p_dir.name == '00_raw_input':
+                p_dir = p_dir.parent
+            elif (p_dir / 'data' / '01_ingestion').exists() and not (p_dir / '01_ingestion').exists():
+                p_dir = p_dir / 'data'
+            dense_cand = p_dir / '04_landmarks' / 'dense_observations.zarr'
+            telem_cand = p_dir / '08_gui_telemetry'
             overlay_mgr = PipelineOverlayManager(
                 parquet_path=self.overlay_parquet or (p_dir / '01_ingestion' / 'frame_index.parquet'),
                 zarr_path=self.overlay_zarr or (p_dir / '01_ingestion' / 'masks_and_kp2d.zarr'),
+                dense_zarr_path=dense_cand if dense_cand.exists() else None,
+                telemetry_dir=telem_cand if telem_cand.is_dir() else None,
             )
         if overlay_mgr is None or not overlay_mgr._frame_data:
             overlay_mgr = PipelineOverlayManager.discover(path)

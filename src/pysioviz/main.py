@@ -97,7 +97,7 @@ def main(argv: list[str] | None = None):
         '--pipeline-dir',
         type=str,
         default=None,
-        help='Optional path to gait analysis pipeline workspace directory containing 01_ingestion/ artifacts',
+        help='Optional path to gait analysis pipeline data directory containing stage artifacts (01_ingestion/, 04_landmarks/, 08_gui_telemetry/)',
     )
     parser.add_argument(
         '--overlay-parquet',

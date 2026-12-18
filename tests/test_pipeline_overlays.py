@@ -1,5 +1,6 @@
 """Unit tests for PysioViz pipeline computer vision overlays."""
 
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -7,10 +8,12 @@ import threading
 import time
 import unittest
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import zarr
 
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-from PyQt6 import QtCore, QtGui, QtWidgets
+from PyQt6 import QtGui, QtWidgets
 
 from pysioviz.qt.pipeline_overlays import (
     DEFAULT_CAMERA_IDS,
@@ -29,17 +32,22 @@ class TestPipelineOverlays(unittest.TestCase):
             cls.app = QtWidgets.QApplication(['unittest'])
 
     def test_pipeline_overlay_manager_discovery(self):
-        workspace_src = Path('c:/Users/maxim/Documents/Code/Frameworks/hermes-gait-analysis/src')
-        if not workspace_src.exists():
-            self.skipTest('hermes-gait-analysis workspace not found on disk.')
+        workspace_data = Path('c:/Users/maxim/Documents/Code/Frameworks/hermes-gait-analysis/data')
+        if not workspace_data.exists():
+            self.skipTest('hermes-gait-analysis data folder not found on disk.')
 
-        mgr = PipelineOverlayManager.discover(workspace_src)
+        mgr = PipelineOverlayManager.discover(workspace_data)
         self.assertIsNotNone(mgr)
         self.assertGreater(len(mgr._frame_data), 0)
 
-        # Test querying cam 40478064 frame 2260 (where subject is present)
+        # Query a frame where the subject is present for the first camera
         cam_id = str(DEFAULT_CAMERA_IDS[0])
-        data = mgr.get_overlay_data(cam_id, 2260)
+        sample_entry = next(
+            (e for e in mgr._frame_data.values() if e.cam_id == cam_id and e.subj_present),
+            None,
+        )
+        self.assertIsNotNone(sample_entry)
+        data = mgr.get_overlay_data(cam_id, sample_entry.frame_idx)
         self.assertIsNotNone(data)
         self.assertIsInstance(data, FrameOverlayData)
         self.assertEqual(data.cam_id, cam_id)
@@ -269,6 +277,73 @@ class TestPipelineOverlays(unittest.TestCase):
             finally:
                 dock.stop_all()
                 dock.close()
+
+    def test_discovery_matches_hermes_data_folder_structure(self):
+        cam_id = '40478064'
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root = Path(tmpdir)
+            data_root = repo_root / 'data'
+            raw_dir = data_root / '00_raw_input'
+            ing_dir = data_root / '01_ingestion'
+            lm_dir = data_root / '04_landmarks'
+            telem_dir = data_root / '08_gui_telemetry'
+            for d in (raw_dir, ing_dir, lm_dir, telem_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # 01_ingestion/frame_index.parquet
+            tbl = pa.table(
+                {
+                    'cam_id': [cam_id],
+                    'frame_idx': [10],
+                    't_mid_sec': [0.5],
+                    'subj_present': [True],
+                    'reid_cosine_sim': [0.91],
+                    'bbox_xyxy': [[10.0, 20.0, 110.0, 220.0]],
+                }
+            )
+            pq.write_table(tbl, str(ing_dir / 'frame_index.parquet'))
+
+            # 01_ingestion/masks_and_kp2d.zarr
+            zarr_path, _ = self._create_synthetic_zarr_v3_masks(ing_dir, cam_id=cam_id, n_frames=1)
+            self.assertTrue(zarr_path.exists())
+
+            # 04_landmarks/dense_observations.zarr
+            dense_root = zarr.open_group(store=str(lm_dir / 'dense_observations.zarr'), mode='w', zarr_format=3)
+            kp_grp = dense_root.create_group('kp2d_full')
+            conf_grp = dense_root.create_group('kp2d_conf')
+            kp_grp.create_array(f'cam_{cam_id}', data=np.array([[[100.0, 200.0], [120.0, 240.0]]], dtype=np.float32))
+            conf_grp.create_array(f'cam_{cam_id}', data=np.array([[0.95, 0.90]], dtype=np.float32))
+
+            # 08_gui_telemetry/reprojection_overlays_{c}.json
+            telem_payload = {
+                'cam_id': int(cam_id),
+                'frames': [
+                    {
+                        'frame_idx': 10,
+                        't_mid_sec': 0.5,
+                        'bone_polylines_uv': [[[11.0, 22.0], [33.0, 44.0]]],
+                    }
+                ],
+            }
+            (telem_dir / f'reprojection_overlays_{cam_id}.json').write_text(
+                json.dumps(telem_payload), encoding='utf-8'
+            )
+
+            for search_root in (data_root, raw_dir, repo_root):
+                mgr = PipelineOverlayManager.discover(search_root)
+                self.assertIsNotNone(mgr, f'Failed to discover overlays from {search_root}')
+                try:
+                    self.assertEqual(mgr.parquet_path, (ing_dir / 'frame_index.parquet').resolve())
+                    self.assertEqual(mgr.zarr_path, (ing_dir / 'masks_and_kp2d.zarr').resolve())
+                    self.assertEqual(mgr.dense_zarr_path, (lm_dir / 'dense_observations.zarr').resolve())
+                    self.assertEqual(mgr.telemetry_dir, telem_dir.resolve())
+
+                    ov = mgr.get_overlay_data(cam_id, 10)
+                    self.assertIsNotNone(ov)
+                    self.assertEqual(ov.bone_polylines, [[(11.0, 22.0), (33.0, 44.0)]])
+                    self.assertIn(cam_id, mgr._dense_kps)
+                finally:
+                    mgr.stop()
 
 
 if __name__ == '__main__':

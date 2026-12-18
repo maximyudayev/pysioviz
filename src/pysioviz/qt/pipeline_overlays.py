@@ -2,8 +2,8 @@
 Pipeline Overlay Manager for PysioViz.
 
 Loads and synchronizes computer vision gait analysis artifacts (Stage 1 ingestion
-bounding boxes and foreground segmentation masks, Stage 3 2D/3D dense landmarks,
-and Stage 7 wireframe reprojection overlays) on top of external camera video feeds.
+bounding boxes and foreground segmentation masks, Stage 4 2D/3D dense landmarks,
+and Stage 8 wireframe reprojection overlays) on top of external camera video feeds.
 """
 
 from __future__ import annotations
@@ -222,7 +222,7 @@ class PipelineOverlayManager:
             for i in range(self._num_prefetch_workers)
         ]
 
-        # Reprojection overlays from Stage 7 JSON: (cam_str, frame_idx) -> polylines
+        # Reprojection overlays from Stage 8 JSON: (cam_str, frame_idx) -> polylines
         self._reproj_polylines: Dict[Tuple[str, int], List[List[Tuple[float, float]]]] = {}
 
         # Display flags
@@ -239,34 +239,27 @@ class PipelineOverlayManager:
 
     @classmethod
     def discover(cls, search_root: str | Path) -> Optional[PipelineOverlayManager]:
-        """Auto-discover Stage 1/3/7 artifacts in a session or workspace root."""
+        """Auto-discover Stage 1/4/8 artifacts in a session or pipeline data root."""
         root = Path(search_root).resolve()
+        search_bases = [root, root.parent, root / 'data']
         candidates_parquet = [
-            root / '01_ingestion' / 'frame_index.parquet',
+            *[base / '01_ingestion' / 'frame_index.parquet' for base in search_bases],
             root / 'frame_index.parquet',
-            root.parent / '01_ingestion' / 'frame_index.parquet',
-            root / '..' / '01_ingestion' / 'frame_index.parquet',
         ]
         candidates_detections = [
-            root / '01_ingestion' / 'detections.parquet',
+            *[base / '01_ingestion' / 'detections.parquet' for base in search_bases],
             root / 'detections.parquet',
-            root.parent / '01_ingestion' / 'detections.parquet',
-            root / '..' / '01_ingestion' / 'detections.parquet',
         ]
         candidates_zarr = [
-            root / '01_ingestion' / 'masks_and_kp2d.zarr',
+            *[base / '01_ingestion' / 'masks_and_kp2d.zarr' for base in search_bases],
             root / 'masks_and_kp2d.zarr',
-            root.parent / '01_ingestion' / 'masks_and_kp2d.zarr',
-            root / '..' / '01_ingestion' / 'masks_and_kp2d.zarr',
         ]
         candidates_dense = [
-            root / '03_landmarks_2d_3d' / 'dense_observations.zarr',
+            *[base / '04_landmarks' / 'dense_observations.zarr' for base in search_bases],
             root / 'dense_observations.zarr',
-            root.parent / '03_landmarks_2d_3d' / 'dense_observations.zarr',
         ]
         candidates_telemetry = [
-            root / '07_gui_telemetry',
-            root.parent / '07_gui_telemetry',
+            *[base / '08_gui_telemetry' for base in search_bases],
         ]
 
         found_parquet = next((p for p in candidates_parquet if p.exists() and p.is_file()), None)
@@ -558,7 +551,7 @@ class PipelineOverlayManager:
                 print(f'[PipelineOverlayManager] Error opening dense landmarks Zarr: {e}', flush=True)
 
     def _load_telemetry_json(self):
-        """Load optional Stage 7 2D reprojection polylines."""
+        """Load optional Stage 8 2D reprojection polylines."""
         if not self.telemetry_dir or not self.telemetry_dir.exists():
             return
 
