@@ -19,6 +19,7 @@ Locally run dashboard for visualization, inspection and annotation of realtime p
 ## Documentation
 See the [docs/](docs/) folder for architecture and integration guides:
 - [Agent & MCP Automation Architecture](docs/mcp_architecture.md) — in-process localhost bridge, live vs. headless regimes, native `play_to` playback semantics, and token-usage guidance for blocking vs. non-blocking agent calls.
+- [Cross-Repository Refinement Guide (`hermes-gait-analysis`)](docs/cross_repo_refinement_guide.md) — environment isolation, skill sharing, autonomous headless `/goal` loops, and live visual co-browsing from an external repo.
 
 ## Installation
 ### GUI
