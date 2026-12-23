@@ -127,6 +127,29 @@ def _build_parser() -> argparse.ArgumentParser:
         default=720,
         help='Desired decoded video target height in pixels (default: 720)',
     )
+    parser.add_argument(
+        '--agent-port',
+        type=int,
+        default=None,
+        help='Start the localhost-only HTTP/JSON agent bridge on 127.0.0.1:<port> (0 selects an ephemeral port)',
+    )
+    parser.add_argument(
+        '--headless',
+        action='store_true',
+        help='Run PysioViz offscreen (QT_QPA_PLATFORM=offscreen) with the agent bridge enabled and no visible window',
+    )
+    parser.add_argument(
+        '--headless-width',
+        type=_positive_int,
+        default=1920,
+        help='Virtual window width in pixels when running with --headless (default: 1920)',
+    )
+    parser.add_argument(
+        '--headless-height',
+        type=_positive_int,
+        default=1080,
+        help='Virtual window height in pixels when running with --headless (default: 1080)',
+    )
     return parser
 
 
@@ -141,6 +164,9 @@ def main(argv: list[str] | None = None):
             pass
 
     args = _build_parser().parse_args(argv)
+
+    if args.headless:
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
     # Native Qt PysiovizMainWindow Desktop App
     # Enable High DPI scaling
@@ -171,21 +197,45 @@ def main(argv: list[str] | None = None):
         if hasattr(window, 'show_mask_action'):
             window.show_mask_action.setChecked(False)
 
-    # Force creation of native Win32 HWND and apply window icon
-    window.winId()
-    _update_icons(app, window)
+    # Optionally start localhost-only semantic agent bridge
+    agent_port = args.agent_port
+    if agent_port is None and os.environ.get('PYSIOVIZ_AGENT_PORT'):
+        try:
+            agent_port = int(os.environ['PYSIOVIZ_AGENT_PORT'])
+        except ValueError:
+            agent_port = None
+    if agent_port is None and args.headless:
+        agent_port = 0
 
-    # React to OS theme changes
-    app.styleHints().colorSchemeChanged.connect(lambda _: _update_icons(app, window))
+    if agent_port is not None:
+        from pysioviz.agent import AgentBridgeServer, AgentController
 
-    window.showMaximized()
+        controller = AgentController(window)
+        agent_server = AgentBridgeServer(controller, port=agent_port)
+        agent_url = agent_server.start()
+        if hasattr(window, 'attach_agent_server'):
+            window.attach_agent_server(agent_server)
+        print(f'PYSIOVIZ_AGENT_URL={agent_url}', flush=True)
+
+    if args.headless:
+        window.resize(args.headless_width, args.headless_height)
+        window.apply_proportional_layout()
+    else:
+        # Force creation of native Win32 HWND and apply window icon
+        window.winId()
+        _update_icons(app, window)
+
+        # React to OS theme changes
+        app.styleHints().colorSchemeChanged.connect(lambda _: _update_icons(app, window))
+
+        window.showMaximized()
+
+        # Re-send WM_SETICON after startup once the event loop has settled
+        #   to force Windows Taskbar to redraw and replace any fallback python.exe icon
+        QtCore.QTimer.singleShot(150, lambda: _update_icons(app, window))
 
     # Route terminal Ctrl+C (SIGINT) through window.close() so unsaved-progress confirmation runs
     _sigint_timer = _install_sigint_handler(window)  # noqa: F841
-
-    # Re-send WM_SETICON after startup once the event loop has settled
-    #   to force Windows Taskbar to redraw and replace any fallback python.exe icon
-    QtCore.QTimer.singleShot(150, lambda: _update_icons(app, window))
 
     sys.exit(app.exec())
 

@@ -455,6 +455,46 @@ class NotesEditorDock(QtWidgets.QDockWidget):
         self.note_edit.clear()
         self.note_added.emit(note)
 
+    def add_note(
+        self,
+        text: str,
+        start_toa_s: float,
+        end_toa_s: Optional[float] = None,
+        tag: str = 'General',
+    ) -> NaturalLanguageNote:
+        """Programmatically append a natural language note and emit `note_added`."""
+        clean_text = text.strip()
+        if not clean_text:
+            raise ValueError('Note text must be non-empty.')
+        s = float(start_toa_s)
+        e = float(end_toa_s) if end_toa_s is not None else None
+        if e is not None and e < s:
+            s, e = e, s
+
+        self._next_note_seq += 1
+        note = NaturalLanguageNote(
+            note_id=f'note_{int(time.time() * 1000)}_{self._next_note_seq}',
+            created_at=time.time(),
+            start_toa_s=s,
+            end_toa_s=e,
+            tag=(tag or 'General').strip() or 'General',
+            text=clean_text,
+        )
+        self._notes.append(note)
+        self._sort_notes()
+        self._has_unsaved_changes = True
+        self._refresh_table()
+        self.note_added.emit(note)
+        return note
+
+    def delete_note(self, note_id: str) -> bool:
+        """Programmatically remove a note by its `note_id`."""
+        for idx, note in enumerate(self._notes):
+            if note.note_id == note_id:
+                self._delete_note_at(idx)
+                return True
+        return False
+
     def update_note_timing(self, note_id: str, start_toa_s: float, end_toa_s: Optional[float]):
         """Update a note's temporal boundaries after interactive adjustment on the timeline."""
         note = self._find_note_by_id(note_id)

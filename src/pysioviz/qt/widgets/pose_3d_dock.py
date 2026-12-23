@@ -3,7 +3,8 @@
 Independently dockable and tileable 3D OpenGL viewport.
 """
 
-from typing import Optional
+from typing import Any, Dict, Optional
+import math
 import numpy as np
 import h5py
 
@@ -63,6 +64,9 @@ class Pose3DDock(QtWidgets.QDockWidget):
         self._pose_toas: np.ndarray = np.empty(0, dtype=np.float64)
         self._pose_positions: Optional[h5py.Dataset] = None
         self._pose_h5_file: Optional[h5py.File] = None
+        self._last_sample_idx: Optional[int] = None
+        self._last_sample_toa_s: Optional[float] = None
+        self._last_positions_3d: Optional[np.ndarray] = None
 
         # Camera framing settings: aim at skeleton mid-torso, minimal floor, full height
         self._target_pos = QtGui.QVector3D(0.0, 0.0, 0.85)
@@ -229,6 +233,9 @@ class Pose3DDock(QtWidgets.QDockWidget):
 
             pos = np.asarray(self._pose_positions[idx]).astype(np.float32)
             actual_toa_s = float(self._pose_toas[idx])
+            self._last_sample_idx = int(idx)
+            self._last_sample_toa_s = actual_toa_s
+            self._last_positions_3d = pos.reshape(-1, 3).copy() if pos.ndim == 1 else pos.copy()
             self._render_pose(pos)
 
             rel_time_s = actual_toa_s - self.playback_engine.min_toa_s if self.playback_engine.min_toa_s > 0 else 0.0
@@ -260,6 +267,121 @@ class Pose3DDock(QtWidgets.QDockWidget):
 
         if line_pts:
             self.skeleton_lines.setData(pos=np.asarray(line_pts, dtype=np.float32))
+
+    def _render_pose_software_fallback(self, width: int, height: int) -> QtGui.QImage:
+        """Deterministic 3D-to-2D software projection fallback when OpenGL framebuffer is unavailable."""
+        w = max(64, int(width))
+        h = max(64, int(height))
+        img = QtGui.QImage(w, h, QtGui.QImage.Format.Format_ARGB32)
+        img.fill(QtGui.QColor('#10121a'))
+
+        painter = QtGui.QPainter(img)
+        try:
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            if self._last_positions_3d is None or len(self._last_positions_3d) == 0:
+                painter.setPen(QtGui.QPen(QtGui.QColor('#64748b')))
+                painter.drawText(
+                    QtCore.QRect(0, 0, w, h),
+                    QtCore.Qt.AlignmentFlag.AlignCenter,
+                    '3D POSE: STANDBY',
+                )
+                return img
+
+            pts = self._last_positions_3d.astype(np.float64).copy()
+            if self.pose_center_checkbox.isChecked():
+                pts[:, 0] -= pts[0, 0]
+                pts[:, 1] -= pts[0, 1]
+
+            # Rotate by camera azimuth/elevation matching GLViewWidget conventions
+            az = math.radians(float(self._target_azimuth))
+            el = math.radians(float(self._target_elevation))
+            cos_a, sin_a = math.cos(az), math.sin(az)
+            cos_e, sin_e = math.cos(el), math.sin(el)
+
+            # Horizontal projection (u) and vertical projection (v)
+            cx = float(self._target_pos.x())
+            cy = float(self._target_pos.y())
+            cz = float(self._target_pos.z())
+            rel = pts - np.array([cx, cy, cz], dtype=np.float64)
+
+            u = -rel[:, 0] * sin_a + rel[:, 1] * cos_a
+            depth = rel[:, 0] * cos_a + rel[:, 1] * sin_a
+            v = -depth * sin_e + rel[:, 2] * cos_e
+
+            span = max(
+                float(np.nanmax(np.abs(u))) if len(u) else 1.0,
+                float(np.nanmax(np.abs(v))) if len(v) else 1.0,
+                0.6,
+            )
+            scale = 0.42 * min(w, h) / span
+            px = (w * 0.5) + u * scale
+            py = (h * 0.5) - v * scale
+
+            # Draw bone segments
+            painter.setPen(QtGui.QPen(QtGui.QColor('#38bdf8'), 2.5))
+            num_joints = len(pts)
+            for i_start, i_end in XSENS_BONES:
+                if i_start < num_joints and i_end < num_joints:
+                    if np.all(np.isfinite([px[i_start], py[i_start], px[i_end], py[i_end]])):
+                        painter.drawLine(
+                            QtCore.QPointF(float(px[i_start]), float(py[i_start])),
+                            QtCore.QPointF(float(px[i_end]), float(py[i_end])),
+                        )
+
+            # Draw joint markers
+            painter.setPen(QtGui.QPen(QtGui.QColor('#0b0c10'), 1.0))
+            painter.setBrush(QtGui.QBrush(QtGui.QColor('#a855f7')))
+            for j in range(num_joints):
+                if np.isfinite(px[j]) and np.isfinite(py[j]):
+                    painter.drawEllipse(QtCore.QPointF(float(px[j]), float(py[j])), 4.0, 4.0)
+
+            # Footer timestamp badge
+            if self._last_sample_idx is not None and self._last_sample_toa_s is not None:
+                painter.setPen(QtGui.QPen(QtGui.QColor('#94a3b8')))
+                painter.setFont(QtGui.QFont('Consolas', 9))
+                painter.drawText(
+                    QtCore.QRect(8, h - 22, w - 16, 18),
+                    QtCore.Qt.AlignmentFlag.AlignCenter,
+                    f'3D Pose (SW) | Sample #{self._last_sample_idx} | ToA: {self._last_sample_toa_s:.4f}s',
+                )
+        finally:
+            painter.end()
+        return img
+
+    def capture_pose_image(self, width: int = 480, height: int = 480) -> QtGui.QImage:
+        """Capture the 3D pose viewport via OpenGL framebuffer, falling back to software projection offscreen."""
+        try:
+            ctx = self.pose_view.context()
+            if ctx is not None and ctx.isValid() and self.pose_view.isVisible():
+                fb = self.pose_view.grabFramebuffer()
+                if fb is not None and not fb.isNull() and fb.width() > 0 and fb.height() > 0:
+                    if width and height and (fb.width() != width or fb.height() != height):
+                        return fb.scaled(
+                            int(width),
+                            int(height),
+                            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                            QtCore.Qt.TransformationMode.SmoothTransformation,
+                        )
+                    return fb
+        except Exception:
+            pass
+        return self._render_pose_software_fallback(width=width, height=height)
+
+    def get_current_telemetry(self) -> Dict[str, Any]:
+        """Return JSON-serializable telemetry for the currently displayed 3D skeleton."""
+        return {
+            'available': self._pose_positions is not None and self._pose_toas.size > 0,
+            'hdf5_path': self._pose_hdf5_path,
+            'sample_idx': self._last_sample_idx,
+            'toa_s': self._last_sample_toa_s,
+            'center_root': bool(self.pose_center_checkbox.isChecked()),
+            'num_joints': int(len(self._last_positions_3d)) if self._last_positions_3d is not None else 0,
+            'positions_3d': (
+                [[float(c) for c in row] for row in self._last_positions_3d]
+                if self._last_positions_3d is not None
+                else None
+            ),
+        }
 
     def stop_all(self):
         if self._pose_h5_file is not None:

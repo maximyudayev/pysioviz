@@ -59,6 +59,7 @@ local = ["PyQt6", "PyOpenGL"]
 
 [project.scripts]
 pysioviz = "pysioviz.main:main"
+pysioviz-agent = "pysioviz.agent.cli:main"
 
 [project.urls]
 # Homepage = "https://yudayev.com/hermes"

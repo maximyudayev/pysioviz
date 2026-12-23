@@ -7,7 +7,7 @@ Enforces exact aspect ratio matching video frames with zero margin gaps.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import zarr
 
@@ -177,10 +177,14 @@ class VideoCanvasWidget(QtWidgets.QWidget):
             self.show_detections = show_detections
         self.update()
 
-    def _get_image_transform(self) -> Optional[Tuple[int, int, int, int, float, float, float, float]]:
+    def _get_image_transform(
+        self,
+        w_canvas: Optional[int] = None,
+        h_canvas: Optional[int] = None,
+    ) -> Optional[Tuple[int, int, int, int, float, float, float, float]]:
         """Compute canvas-to-video transform `(x, y, target_w, target_h, norm_w, norm_h, sx, sy)`."""
-        w_canvas = self.width()
-        h_canvas = self.height()
+        w_canvas = self.width() if w_canvas is None else int(w_canvas)
+        h_canvas = self.height() if h_canvas is None else int(h_canvas)
         if w_canvas <= 0 or h_canvas <= 0:
             return None
 
@@ -479,11 +483,55 @@ class VideoCanvasWidget(QtWidgets.QWidget):
 
     def paintEvent(self, event: QtGui.QPaintEvent):
         painter = QtGui.QPainter(self)
+        self._paint_to(painter, self.width(), self.height(), include_interactive_chrome=True)
+
+    def render_to_image(
+        self,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        include_interactive_chrome: bool = False,
+    ) -> QtGui.QImage:
+        """Render the current video frame and all active overlays into a standalone QImage at any resolution."""
+        if width is None or height is None:
+            if self._pixmap and not self._pixmap.isNull():
+                default_w = self._pixmap.width()
+                default_h = self._pixmap.height()
+            else:
+                default_w = max(1, int(round(self.orig_video_width)))
+                default_h = max(1, int(round(self.orig_video_height)))
+            if width is None and height is None:
+                width, height = default_w, default_h
+            elif width is None:
+                width = max(1, int(round(height * (default_w / max(1, default_h)))))
+            else:
+                height = max(1, int(round(width * (default_h / max(1, default_w)))))
+
+        img = QtGui.QImage(max(1, int(width)), max(1, int(height)), QtGui.QImage.Format.Format_ARGB32)
+        img.fill(QtGui.QColor('#0b0c10'))
+        painter = QtGui.QPainter(img)
+        try:
+            self._paint_to(
+                painter,
+                img.width(),
+                img.height(),
+                include_interactive_chrome=include_interactive_chrome,
+            )
+        finally:
+            painter.end()
+        return img
+
+    def _paint_to(
+        self,
+        painter: QtGui.QPainter,
+        w_canvas: int,
+        h_canvas: int,
+        include_interactive_chrome: bool = True,
+    ):
         painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QtGui.QColor('#0b0c10'))
+        painter.fillRect(QtCore.QRect(0, 0, w_canvas, h_canvas), QtGui.QColor('#0b0c10'))
 
-        transform = self._get_image_transform()
+        transform = self._get_image_transform(w_canvas=w_canvas, h_canvas=h_canvas)
         if transform is None:
             return
 
@@ -690,8 +738,8 @@ class VideoCanvasWidget(QtWidgets.QWidget):
             for hx, hy in handle_pts:
                 painter.drawRect(QtCore.QRectF(hx - half_h, hy - half_h, half_h * 2.0, half_h * 2.0))
 
-            # Sticky trash icon button in the top-right outer corner
-            trash_rect = self._get_roi_trash_rect()
+            # Sticky trash icon button in the top-right outer corner (live widget only)
+            trash_rect = self._get_roi_trash_rect() if include_interactive_chrome else None
             if trash_rect is not None:
                 bg_brush = self._ROI_TRASH_HOVER_BG_BRUSH if self._roi_trash_hovered else self._ROI_TRASH_BG_BRUSH
                 border_pen = self._ROI_TRASH_HOVER_BORDER_PEN if self._roi_trash_hovered else self._ROI_TRASH_BORDER_PEN
@@ -1116,6 +1164,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self._containers: Dict[str, AspectRatioContainer] = {}
         self._camera_order: List[str] = []
         self._expanded_camera_id: Optional[str] = None
+        self._last_rendered_frames: Dict[str, Tuple[int, float]] = {}
 
         # Synchronized multi-view AOI bounding box staging buffers (per camera)
         self._roi_active: bool = False
@@ -1961,6 +2010,328 @@ class VideoGridDock(QtWidgets.QDockWidget):
             overlay_data=overlay_data,
             mask_info=mask_info,
         )
+        self._last_rendered_frames[cam_id] = (int(frame_id), float(toa_s))
+
+    def wait_for_frames_settled(
+        self,
+        target_toa_s: Optional[float] = None,
+        timeout_s: float = 3.0,
+        resolve_masks: bool = True,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Wait until all cameras have rendered the target frame for `target_toa_s` and resolve masks."""
+        toa_s = float(self.playback_engine.current_toa_s if target_toa_s is None else target_toa_s)
+        expected_frames: Dict[str, int] = {
+            cam_id: worker.get_frame_for_toa(toa_s) for cam_id, worker in self._workers.items()
+        }
+
+        def _all_settled() -> bool:
+            for cam_id, expected_fid in expected_frames.items():
+                rendered = self._last_rendered_frames.get(cam_id)
+                if rendered is None or rendered[0] != expected_fid:
+                    return False
+            return True
+
+        if expected_frames and not _all_settled():
+            loop = QtCore.QEventLoop()
+            timer = QtCore.QTimer()
+            timer.setSingleShot(True)
+
+            def _check_settled(*_args):
+                if _all_settled() and loop.isRunning():
+                    loop.quit()
+
+            connected_workers: List[VideoSeekerWorker] = []
+            for worker in self._workers.values():
+                worker.frame_ready.connect(_check_settled)
+                connected_workers.append(worker)
+
+            timer.timeout.connect(loop.quit)
+            timer.start(max(1, int(timeout_s * 1000)))
+            if not _all_settled():
+                loop.exec()
+            timer.stop()
+            for worker in connected_workers:
+                try:
+                    worker.frame_ready.disconnect(_check_settled)
+                except (RuntimeError, TypeError):
+                    pass
+
+        status: Dict[str, Dict[str, Any]] = {}
+        for cam_id in self._camera_order:
+            viewport = self._viewports.get(cam_id)
+            expected_fid = expected_frames.get(cam_id)
+            rendered = self._last_rendered_frames.get(cam_id)
+            if rendered is None and viewport is not None and viewport.current_frame_id is not None:
+                rendered = (int(viewport.current_frame_id), float(toa_s))
+
+            mask_loaded = False
+            if (
+                resolve_masks
+                and viewport is not None
+                and self.overlay_manager is not None
+                and self.overlay_manager.show_masks
+            ):
+                ov = viewport.canvas._current_overlay
+                if ov is None and rendered is not None:
+                    ov = self.overlay_manager.get_overlay_data(cam_id, rendered[0])
+                if ov is not None and ov.v_idx is not None:
+                    mask_info = self.overlay_manager.get_mask_and_bounds(
+                        cam_id,
+                        ov.v_idx,
+                        blocking=True,
+                    )
+                    if mask_info is not None:
+                        viewport.canvas.set_mask(mask_info)
+                        mask_loaded = True
+            elif viewport is not None and viewport.canvas._mask_info is not None:
+                mask_loaded = True
+
+            status[cam_id] = {
+                'expected_frame_id': expected_fid,
+                'rendered_frame_id': rendered[0] if rendered is not None else None,
+                'rendered_toa_s': rendered[1] if rendered is not None else None,
+                'settled': (
+                    True
+                    if expected_fid is None
+                    else (rendered is not None and rendered[0] == expected_fid)
+                ),
+                'mask_loaded': mask_loaded,
+            }
+
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        return status
+
+    def capture_camera_images(
+        self,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Dict[str, QtGui.QImage]:
+        """Render each registered camera viewport (with overlays) to a QImage at optional custom resolution."""
+        images: Dict[str, QtGui.QImage] = {}
+        for cam_id in self._camera_order:
+            viewport = self._viewports.get(cam_id)
+            if viewport is None:
+                continue
+            images[cam_id] = viewport.canvas.render_to_image(
+                width=width,
+                height=height,
+                include_interactive_chrome=False,
+            )
+        return images
+
+    def capture_grid_image(
+        self,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> QtGui.QImage:
+        """Capture the 2x2 external camera grid.
+
+        When `width` and `height` are omitted and the grid widget is visible with a non-trivial size,
+        captures the live widget directly; when custom dimensions are provided (or in headless/offscreen
+        high-resolution capture), composites crisp offscreen-rendered camera tiles at the exact target size.
+        """
+        if width is None and height is None and self._grid_stage.width() > 32 and self._grid_stage.height() > 32:
+            return self._grid_stage.grab().toImage()
+
+        if self._expanded_camera_id and self._expanded_camera_id in self._viewports:
+            vp = self._viewports[self._expanded_camera_id]
+            return vp.canvas.render_to_image(
+                width=width or 1920,
+                height=height or 1080,
+                include_interactive_chrome=False,
+            )
+
+        out_w = int(width or 1920)
+        out_h = int(height or 1080)
+        composite = QtGui.QImage(max(2, out_w), max(2, out_h), QtGui.QImage.Format.Format_ARGB32)
+        composite.fill(QtGui.QColor('#0b0c10'))
+
+        cams = list(self._camera_order)
+        if not cams:
+            return composite
+
+        cols = 2 if len(cams) > 1 else 1
+        rows = max(1, (len(cams) + cols - 1) // cols)
+        gap = 4
+        cell_w = max(1, (out_w - gap * (cols + 1)) // cols)
+        cell_h = max(1, (out_h - gap * (rows + 1)) // rows)
+
+        painter = QtGui.QPainter(composite)
+        try:
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            header_font = QtGui.QFont('Segoe UI', max(9, min(14, cell_h // 28)), QtGui.QFont.Weight.Bold)
+            painter.setFont(header_font)
+            for idx, cam_id in enumerate(cams):
+                viewport = self._viewports.get(cam_id)
+                if viewport is None:
+                    continue
+                r, c = divmod(idx, cols)
+                x0 = gap + c * (cell_w + gap)
+                y0 = gap + r * (cell_h + gap)
+                tile = viewport.canvas.render_to_image(
+                    width=cell_w,
+                    height=cell_h,
+                    include_interactive_chrome=False,
+                )
+                painter.drawImage(x0, y0, tile)
+
+                # Subtle camera ID + frame badge in top-left corner of each tile
+                fid = viewport.current_frame_id
+                label_txt = f'Cam {cam_id}' + (f' | F#{fid}' if fid is not None else '')
+                fm = QtGui.QFontMetrics(header_font)
+                tw = fm.horizontalAdvance(label_txt) + 14
+                th = fm.height() + 6
+                badge_rect = QtCore.QRectF(x0 + 6, y0 + 6, tw, th)
+                painter.setPen(QtGui.QPen(QtGui.QColor('#38bdf8'), 1.0))
+                painter.setBrush(QtGui.QBrush(QtGui.QColor(15, 23, 42, 210)))
+                painter.drawRoundedRect(badge_rect, 4.0, 4.0)
+                painter.setPen(QtGui.QPen(QtGui.QColor('#f8fafc')))
+                painter.drawText(badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, label_txt)
+        finally:
+            painter.end()
+        return composite
+
+    def get_current_telemetry(self) -> Dict[str, Dict[str, Any]]:
+        """Return JSON-serializable telemetry for each camera at its currently displayed frame."""
+        telemetry: Dict[str, Dict[str, Any]] = {}
+        for cam_id in self._camera_order:
+            viewport = self._viewports.get(cam_id)
+            if viewport is None:
+                continue
+            rendered = self._last_rendered_frames.get(cam_id)
+            ov = viewport.canvas._current_overlay
+            ov_dict: Optional[Dict[str, Any]] = None
+            if ov is not None:
+                kp_summary: Optional[Dict[str, Any]] = None
+                if ov.keypoints_2d is not None:
+                    confs = ov.keypoint_confs
+                    kp_summary = {
+                        'count': int(len(ov.keypoints_2d)),
+                        'mean_conf': float(np.nanmean(confs)) if confs is not None and len(confs) > 0 else None,
+                        'min_conf': float(np.nanmin(confs)) if confs is not None and len(confs) > 0 else None,
+                        'valid_gt_0_2': int(np.sum(confs > 0.2)) if confs is not None else int(len(ov.keypoints_2d)),
+                    }
+                ov_dict = {
+                    'cam_id': ov.cam_id,
+                    'frame_idx': int(ov.frame_idx),
+                    't_mid_sec': float(ov.t_mid_sec),
+                    'subj_present': bool(ov.subj_present),
+                    'reid_cosine_sim': float(ov.reid_cosine_sim),
+                    'reid_margin': float(ov.reid_margin),
+                    'target_prob': float(ov.target_prob),
+                    'det_score': float(ov.det_score),
+                    'track_id': int(ov.track_id),
+                    'assoc_state': int(ov.assoc_state),
+                    'bbox_xyxy': [float(v) for v in ov.bbox_xyxy] if ov.bbox_xyxy is not None else None,
+                    'v_idx': int(ov.v_idx) if ov.v_idx is not None else None,
+                    'num_detections': len(ov.all_detections) if ov.all_detections else 0,
+                    'all_detections': [
+                        {
+                            'det_id': int(d.get('det_id', 0)),
+                            'track_id': int(d.get('track_id', -1)),
+                            'bbox_xyxy': [float(x) for x in d.get('bbox_xyxy', (0.0, 0.0, 0.0, 0.0))],
+                            'det_score': float(d.get('det_score', 0.0)),
+                            'reid_sim_anchor': float(d.get('reid_sim_anchor', 0.0)),
+                            'reid_margin': float(d.get('reid_margin', 0.0)),
+                            'target_prob': float(d.get('target_prob', 0.0)),
+                            'is_target': bool(d.get('is_target', False)),
+                            'assoc_state': int(d.get('assoc_state', 0)),
+                        }
+                        for d in (ov.all_detections or [])
+                    ],
+                    'keypoints_summary': kp_summary,
+                    'has_bone_polylines': bool(ov.bone_polylines),
+                }
+
+            roi_bbox = viewport.canvas.get_roi_bbox()
+            telemetry[cam_id] = {
+                'frame_id': rendered[0] if rendered is not None else viewport.current_frame_id,
+                'toa_s': rendered[1] if rendered is not None else None,
+                'orig_resolution': [
+                    int(round(viewport.canvas.orig_video_width)),
+                    int(round(viewport.canvas.orig_video_height)),
+                ],
+                'has_mask': viewport.canvas._mask_info is not None,
+                'roi_visible': viewport.canvas.is_roi_visible(),
+                'roi_bbox_xyxy': [float(v) for v in roi_bbox] if roi_bbox is not None else None,
+                'overlay': ov_dict,
+            }
+        return telemetry
+
+    def list_aois(self) -> List[Dict[str, Any]]:
+        """Return all staged multi-view AOI entries as JSON-serializable dicts."""
+        entries: List[Dict[str, Any]] = []
+        n = self.added_aoi_count
+        t0 = float(self.playback_engine.min_toa_s)
+        for idx in range(n):
+            toa_s = float(self._toa_buffers[idx]) if idx < len(self._toa_buffers) else float('nan')
+            cams_data: Dict[str, Any] = {}
+            for cam_id in self._camera_order:
+                b_arr = self._bbox_buffers.get(cam_id)
+                f_arr = self._frame_idx_buffers.get(cam_id)
+                v_arr = self._valid_buffers.get(cam_id)
+                is_valid = bool(v_arr[idx]) if v_arr is not None and idx < len(v_arr) else False
+                bbox = (
+                    [float(x) for x in b_arr[idx]]
+                    if is_valid and b_arr is not None and idx < len(b_arr) and not np.isnan(b_arr[idx]).any()
+                    else None
+                )
+                fid = int(f_arr[idx]) if f_arr is not None and idx < len(f_arr) else -1
+                cams_data[cam_id] = {'valid': is_valid, 'frame_id': fid, 'bbox_xyxy': bbox}
+            entries.append(
+                {
+                    'index': idx,
+                    'toa_s': toa_s if np.isfinite(toa_s) else None,
+                    'rel_s': (toa_s - t0) if np.isfinite(toa_s) and t0 > 0 else None,
+                    'cameras': cams_data,
+                }
+            )
+        return entries
+
+    def set_aoi_bboxes(
+        self,
+        bboxes_by_cam: Dict[str, Optional[Tuple[float, float, float, float]]],
+        commit: bool = True,
+    ) -> int:
+        """Programmatically set per-camera AOI bounding boxes at the current timestamp and optionally commit."""
+        self.set_roi_active(True)
+        for cam_id in self._camera_order:
+            viewport = self._viewports.get(cam_id)
+            if viewport is None:
+                continue
+            bbox = bboxes_by_cam.get(cam_id)
+            if bbox is None:
+                viewport.canvas.set_roi_visible(False)
+            else:
+                viewport.canvas.set_roi_visible(True)
+                viewport.canvas.set_roi_bbox(tuple(float(v) for v in bbox))
+        if commit:
+            return self.add_current_aoi()
+        return self.added_aoi_count
+
+    def delete_aoi(self, index: int) -> bool:
+        """Remove staged AOI entry `index` across all camera buffers."""
+        count = self.added_aoi_count
+        if index < 0 or index >= count:
+            return False
+        for cam_id in self._camera_order:
+            self._bbox_buffers[cam_id] = np.delete(self._bbox_buffers[cam_id], index, axis=0)
+            self._frame_idx_buffers[cam_id] = np.delete(self._frame_idx_buffers[cam_id], index, axis=0)
+            self._valid_buffers[cam_id] = np.delete(self._valid_buffers[cam_id], index, axis=0)
+        if index < len(self._toa_buffers):
+            self._toa_buffers = np.delete(self._toa_buffers, index, axis=0)
+        new_count = self.added_aoi_count
+        if new_count == 0:
+            self._current_aoi_idx = None
+            self._editing_aoi_idx = None
+        else:
+            self._current_aoi_idx = min(index, new_count - 1)
+            self._editing_aoi_idx = None
+        self._has_unsaved_changes = True
+        self._update_aoi_controls()
+        return True
 
     def stop_all(self):
         """Stop all background seeker workers and overlay manager prefetcher."""

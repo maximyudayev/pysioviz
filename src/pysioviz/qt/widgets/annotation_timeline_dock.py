@@ -7,8 +7,9 @@ mask selection & deletion, horizontal-only zooming, and relative time axis.
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 import h5py
 
@@ -1529,6 +1530,117 @@ class AnnotationTimelineDock(QtWidgets.QDockWidget):
         self._intervals.append(interval)
         self._has_unsaved_changes = True
         return interval
+
+    def list_activity_intervals(self) -> List[Dict[str, Any]]:
+        """Return all timeline transition/activity intervals as JSON-serializable dicts."""
+        t0 = float(self.playback_engine.min_toa_s)
+        result: List[Dict[str, Any]] = []
+        for idx, inv in enumerate(self._intervals):
+            result.append(
+                {
+                    'index': idx,
+                    'label': inv.label,
+                    'start_toa_s': float(inv.start_toa_s),
+                    'end_toa_s': float(inv.end_toa_s),
+                    'start_rel_s': float(inv.start_toa_s - t0) if t0 > 0 else float(inv.start_toa_s),
+                    'end_rel_s': float(inv.end_toa_s - t0) if t0 > 0 else float(inv.end_toa_s),
+                    'duration_s': float(inv.end_toa_s - inv.start_toa_s),
+                    'track': int(inv.row),
+                }
+            )
+        return result
+
+    def remove_activity_interval(self, index: int) -> bool:
+        """Delete an activity interval by index."""
+        if index < 0 or index >= len(self._intervals):
+            return False
+        inv = self._intervals.pop(index)
+        if inv.mask_item is not None:
+            if self._selected_mask is inv.mask_item:
+                self._selected_mask = None
+                self.btn_delete_mask.setEnabled(False)
+            self.plot_widget.removeItem(inv.mask_item)
+        self._has_unsaved_changes = True
+        return True
+
+    def clear_activity_intervals(self):
+        """Remove all activity intervals from the timeline."""
+        for inv in self._intervals:
+            if inv.mask_item is not None:
+                self.plot_widget.removeItem(inv.mask_item)
+        self._intervals.clear()
+        self._selected_mask = None
+        self.btn_delete_mask.setEnabled(False)
+        self._has_unsaved_changes = True
+
+    def save_annotations_hdf5(self, file_path: Union[str, Path]) -> int:
+        """Programmatically save timeline activity intervals to an HDF5 file."""
+        sorted_intervals = sorted(self._intervals, key=lambda x: x.start_toa_s)
+        ann_dtype = np.dtype(
+            [
+                ('label', 'S50'),
+                ('task_start', np.float64),
+                ('task_end', np.float64),
+                ('duration', np.float64),
+                ('track', np.int32),
+            ]
+        )
+
+        ann_array = np.zeros(len(sorted_intervals), dtype=ann_dtype)
+        for idx, ann in enumerate(sorted_intervals):
+            ann_array[idx]['label'] = ann.label.encode('utf-8')
+            ann_array[idx]['task_start'] = float(ann.start_toa_s)
+            ann_array[idx]['task_end'] = float(ann.end_toa_s)
+            ann_array[idx]['duration'] = float(ann.end_toa_s - ann.start_toa_s)
+            ann_array[idx]['track'] = int(ann.row)
+
+        with h5py.File(str(file_path), 'w') as hdf5:
+            ds = hdf5.create_dataset('annotations', data=ann_array)
+            ds.attrs['total_annotations'] = len(sorted_intervals)
+            ds.attrs['saved_timestamp'] = time.strftime('%Y-%m-%d %H:%M:%S')
+
+        self._has_unsaved_changes = False
+        return len(sorted_intervals)
+
+    def load_annotations_hdf5(self, file_path: Union[str, Path]) -> int:
+        """Programmatically load timeline activity intervals from an HDF5 file."""
+        with h5py.File(str(file_path), 'r') as hdf5:
+            if 'annotations' not in hdf5:
+                raise KeyError("No 'annotations' dataset found.")
+            data = hdf5['annotations'][:]
+
+        for inv in self._intervals:
+            if inv.mask_item is not None:
+                self.plot_widget.removeItem(inv.mask_item)
+        self._intervals.clear()
+        self._selected_mask = None
+        self.btn_delete_mask.setEnabled(False)
+
+        dtype_names = data.dtype.names or ()
+        for i, row_data in enumerate(data):
+            raw_label = row_data['label']
+            label = (
+                raw_label.decode('utf-8', errors='replace').rstrip('\x00')
+                if isinstance(raw_label, (bytes, np.bytes_))
+                else str(raw_label)
+            )
+            s = float(row_data['task_start'])
+            e = float(row_data['task_end'])
+            if 'track' in dtype_names:
+                raw_track = row_data['track']
+            elif 'row' in dtype_names:
+                raw_track = row_data['row']
+            else:
+                raw_track = i % 3
+            if isinstance(raw_track, (bytes, np.bytes_)):
+                raw_track = raw_track.decode('utf-8', errors='replace').rstrip('\x00')
+            if isinstance(raw_track, str):
+                raw_track = raw_track.replace('GT ', '').strip()
+            r = max(0, min(2, int(raw_track)))
+            self.add_activity_interval(label, s, e, row=r)
+
+        self._has_unsaved_changes = False
+        return len(data)
 
     def _on_save_hdf5(self):
         """Save annotations in structured HDF5 format matching HERMES specification."""

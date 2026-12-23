@@ -58,12 +58,14 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.resize(1720, 980)
         self.setWindowState(self.windowState() | QtCore.Qt.WindowState.WindowMaximized)
 
+        self.session_path: Optional[str] = None
         self.pipeline_dir: Optional[str] = pipeline_dir
         self.overlay_parquet: Optional[str] = overlay_parquet
         self.overlay_zarr: Optional[str] = overlay_zarr
         self.hwaccel: Optional[str] = hwaccel
         self.target_height: Optional[int] = target_height
         self.overlay_manager: Optional[PipelineOverlayManager] = None
+        self._agent_server = None
         self._confirming_exit: bool = False
 
         # Enable dock nesting and customize corners for spanning top and bottom docks
@@ -484,6 +486,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         if not path.exists():
             return
 
+        self.session_path = str(path.resolve())
         self.status_session_label.setText(f'Session: {path.name} ({path})')
         trial_toas_min: list[float] = []
         trial_toas_max: list[float] = []
@@ -811,12 +814,47 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.activateWindow()
         self.close()
 
+    def set_overlay_visibility(
+        self,
+        show_bbox: Optional[bool] = None,
+        show_mask: Optional[bool] = None,
+        show_pose: Optional[bool] = None,
+        show_reid_label: Optional[bool] = None,
+        show_detections: Optional[bool] = None,
+    ):
+        """Update overlay visibility in VideoGridDock and keep menu check states synchronized."""
+        if show_bbox is not None and hasattr(self, 'show_bbox_action'):
+            self.show_bbox_action.setChecked(bool(show_bbox))
+        if show_mask is not None and hasattr(self, 'show_mask_action'):
+            self.show_mask_action.setChecked(bool(show_mask))
+        if show_pose is not None and hasattr(self, 'show_pose_action'):
+            self.show_pose_action.setChecked(bool(show_pose))
+        if show_reid_label is not None and hasattr(self, 'show_reid_label_action'):
+            self.show_reid_label_action.setChecked(bool(show_reid_label))
+        if show_detections is not None and hasattr(self, 'show_detections_action'):
+            self.show_detections_action.setChecked(bool(show_detections))
+        if hasattr(self, 'video_grid_dock'):
+            self.video_grid_dock.set_overlay_visibility(
+                show_bbox=show_bbox,
+                show_mask=show_mask,
+                show_pose=show_pose,
+                show_reid_label=show_reid_label,
+                show_detections=show_detections,
+            )
+
+    def attach_agent_server(self, server) -> None:
+        """Attach an AgentBridgeServer instance so it stops cleanly when the window closes."""
+        self._agent_server = server
+
     def closeEvent(self, event: QtGui.QCloseEvent):
         """Confirm exit if unsaved progress exists, then cleanly stop worker threads."""
         if not self._confirm_exit_if_unsaved():
             event.ignore()
             return
 
+        if self._agent_server is not None:
+            self._agent_server.stop()
+            self._agent_server = None
         self.playback_engine.pause()
         if hasattr(self, 'video_grid_dock'):
             self.video_grid_dock.stop_all()

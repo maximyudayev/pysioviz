@@ -999,6 +999,159 @@ class PipelineOverlayManager:
         self._schedule_lookahead(cam_str, v_idx)
         return res
 
+    def query_anomalies(
+        self,
+        cam_id: Optional[str] = None,
+        reasons: Optional[List[str]] = None,
+        min_reid_sim: Optional[float] = None,
+        min_reid_margin: Optional[float] = None,
+        min_target_prob: Optional[float] = None,
+        max_gap_frames: int = 3,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Scan loaded pipeline overlay metadata and group contiguous anomalous frames into intervals.
+
+        Supported reason filters:
+            - `missing_target`: `subj_present` is False
+            - `low_reid_sim`: `subj_present` is True and `reid_cosine_sim < min_reid_sim` (default 0.65)
+            - `low_reid_margin`: `subj_present` is True and `reid_margin < min_reid_margin` (default 0.05)
+            - `low_target_prob`: `subj_present` is True and `target_prob < min_target_prob` (default 0.5)
+            - `track_switch`: target `track_id` changed from the previous valid frame for the same camera
+            - `multi_detection`: 2 or more raw detections present in the frame
+        """
+        allowed_reasons = set(reasons) if reasons else {
+            'missing_target',
+            'low_reid_sim',
+            'low_reid_margin',
+            'low_target_prob',
+            'track_switch',
+        }
+        sim_thr = 0.65 if min_reid_sim is None else float(min_reid_sim)
+        margin_thr = 0.05 if min_reid_margin is None else float(min_reid_margin)
+        prob_thr = 0.50 if min_target_prob is None else float(min_target_prob)
+        gap = max(1, int(max_gap_frames))
+
+        target_cams = (
+            [self._normalize_cam_id(cam_id)]
+            if cam_id is not None
+            else sorted(self._cam_frames.keys())
+        )
+        if not target_cams and self._frame_data:
+            target_cams = sorted({k[0] for k in self._frame_data.keys()})
+
+        intervals: List[Dict[str, Any]] = []
+
+        for cam in target_cams:
+            if cam in self._cam_frames:
+                frame_ids = [int(x) for x in self._cam_frames[cam]]
+            else:
+                frame_ids = sorted(fid for c, fid in self._frame_data.keys() if c == cam)
+
+            prev_valid_track: Optional[int] = None
+            active_runs: Dict[str, Dict[str, Any]] = {}
+
+            def _flush_run(reason_key: str):
+                run = active_runs.pop(reason_key, None)
+                if run is not None:
+                    intervals.append(run)
+
+            for fid in frame_ids:
+                entry = self._frame_data.get((cam, fid))
+                if entry is None:
+                    continue
+
+                triggered: Dict[str, float] = {}
+                if 'missing_target' in allowed_reasons and not entry.subj_present:
+                    triggered['missing_target'] = 1.0
+
+                if entry.subj_present:
+                    if 'low_reid_sim' in allowed_reasons and entry.reid_cosine_sim < sim_thr:
+                        triggered['low_reid_sim'] = float(sim_thr - entry.reid_cosine_sim)
+                    if (
+                        'low_reid_margin' in allowed_reasons
+                        and (entry.all_detections is not None or min_reid_margin is not None)
+                        and entry.reid_margin < margin_thr
+                    ):
+                        triggered['low_reid_margin'] = float(margin_thr - entry.reid_margin)
+                    if (
+                        'low_target_prob' in allowed_reasons
+                        and (entry.all_detections is not None or min_target_prob is not None)
+                        and entry.target_prob < prob_thr
+                    ):
+                        triggered['low_target_prob'] = float(prob_thr - entry.target_prob)
+                    if (
+                        'track_switch' in allowed_reasons
+                        and entry.track_id >= 0
+                        and prev_valid_track is not None
+                        and entry.track_id != prev_valid_track
+                    ):
+                        triggered['track_switch'] = 1.0
+                    if entry.track_id >= 0:
+                        prev_valid_track = entry.track_id
+
+                if (
+                    'multi_detection' in allowed_reasons
+                    and entry.all_detections is not None
+                    and len(entry.all_detections) >= 2
+                ):
+                    triggered['multi_detection'] = float(len(entry.all_detections))
+
+                # Close expired runs
+                for reason_key in list(active_runs.keys()):
+                    if reason_key not in triggered and (fid - active_runs[reason_key]['end_frame']) > gap:
+                        _flush_run(reason_key)
+
+                # Update or start runs
+                for reason_key, severity in triggered.items():
+                    run = active_runs.get(reason_key)
+                    if run is not None and (fid - run['end_frame']) <= gap:
+                        run['end_frame'] = fid
+                        run['end_t_mid_sec'] = float(entry.t_mid_sec)
+                        run['num_frames'] += 1
+                        if severity > run['peak_severity']:
+                            run['peak_severity'] = float(severity)
+                            run['peak_frame'] = fid
+                            run['peak_t_mid_sec'] = float(entry.t_mid_sec)
+                            run['peak_metrics'] = {
+                                'reid_cosine_sim': float(entry.reid_cosine_sim),
+                                'reid_margin': float(entry.reid_margin),
+                                'target_prob': float(entry.target_prob),
+                                'track_id': int(entry.track_id),
+                                'assoc_state': int(entry.assoc_state),
+                                'num_detections': len(entry.all_detections) if entry.all_detections else 0,
+                            }
+                    else:
+                        if run is not None:
+                            _flush_run(reason_key)
+                        active_runs[reason_key] = {
+                            'cam_id': cam,
+                            'reason': reason_key,
+                            'start_frame': fid,
+                            'end_frame': fid,
+                            'peak_frame': fid,
+                            'start_t_mid_sec': float(entry.t_mid_sec),
+                            'end_t_mid_sec': float(entry.t_mid_sec),
+                            'peak_t_mid_sec': float(entry.t_mid_sec),
+                            'num_frames': 1,
+                            'peak_severity': float(severity),
+                            'peak_metrics': {
+                                'reid_cosine_sim': float(entry.reid_cosine_sim),
+                                'reid_margin': float(entry.reid_margin),
+                                'target_prob': float(entry.target_prob),
+                                'track_id': int(entry.track_id),
+                                'assoc_state': int(entry.assoc_state),
+                                'num_detections': len(entry.all_detections) if entry.all_detections else 0,
+                            },
+                        }
+
+            for reason_key in list(active_runs.keys()):
+                _flush_run(reason_key)
+
+        intervals.sort(key=lambda item: (item['start_frame'], item['cam_id'], item['reason']))
+        if limit is not None and limit > 0:
+            return intervals[: int(limit)]
+        return intervals
+
     def stop(self):
         """Stop all background prefetch worker threads cleanly."""
         self._prefetch_running = False
