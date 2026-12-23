@@ -70,6 +70,7 @@ class TestCliTargetHeight(unittest.TestCase):
 
             class _FakeWorker(QtCore.QObject):
                 frame_ready = QtCore.pyqtSignal(str, int, float, object)
+                decoding_state_changed = QtCore.pyqtSignal(str, bool)
 
                 def __init__(self, **kwargs):
                     super().__init__()
@@ -77,6 +78,7 @@ class TestCliTargetHeight(unittest.TestCase):
                     self.aspect_ratio = 16.0 / 9.0
                     self._orig_width = 1920
                     self._orig_height = 1080
+                    self.is_decoding = False
 
                 def start(self):
                     pass

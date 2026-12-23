@@ -28,6 +28,7 @@ class _FakeVideoWorker(QtCore.QObject):
     """Deterministic in-memory video worker emitting synthetic RGB frames immediately."""
 
     frame_ready = QtCore.pyqtSignal(str, int, float, QtGui.QImage)
+    decoding_state_changed = QtCore.pyqtSignal(str, bool)
 
     def __init__(self, unique_id: str, toas: np.ndarray, width: int = 1280, height: int = 720, **_kwargs):
         super().__init__()
@@ -36,6 +37,7 @@ class _FakeVideoWorker(QtCore.QObject):
         self._orig_width = width
         self._orig_height = height
         self.aspect_ratio = width / float(height)
+        self.is_decoding = False
 
     def start(self):
         return

@@ -14,9 +14,11 @@ from unittest import mock
 import numpy as np
 
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-from PyQt6 import QtCore, QtWidgets
+from PyQt6 import QtCore, QtGui, QtWidgets
 
+from pysioviz.qt.playback_engine import PlaybackEngine
 from pysioviz.qt.video_seeker import VideoSeekerWorker
+from pysioviz.qt.widgets.video_grid_dock import VideoCanvasWidget, VideoGridDock
 from pysioviz.utils.cache import (
     SharedVideoCircularBuffer,
     VideoDecoderSubprocessManager,
@@ -307,9 +309,9 @@ class TestVideoDecoderHistoryBackpressure(unittest.TestCase):
                 target_height=None,
             )
             try:
-                # Advance sequentially through frame 20
+                # Advance sequentially through frame 20 (first frame allows extra time for spawned subprocess startup)
                 for fid in range(21):
-                    res = mgr.wait_for_frame(fid, timeout_s=3.0)
+                    res = mgr.wait_for_frame(fid, timeout_s=8.0 if fid == 0 else 3.0)
                     self.assertIsNotNone(res, f'Failed to decode frame {fid}')
 
                 # Stepping backward 20 -> 10 must all be immediate cache hits (no wait/seek)
@@ -427,6 +429,151 @@ class TestVideoSeekerWorkerHistoryAndPreroll(unittest.TestCase):
             self.assertEqual(emitted, [(30, 1.0)])
         finally:
             worker.stop()
+
+
+class TestDecodingOverlay(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance()
+        if cls.app is None:
+            cls.app = QtWidgets.QApplication(['unittest'])
+
+    def _create_worker(self, fake_mgr):
+        toas = np.arange(120, dtype=np.float64) / 30.0
+        with mock.patch.object(
+            VideoSeekerWorker, '_get_video_properties', return_value=(160, 120, 30.0, 120)
+        ), mock.patch(
+            'pysioviz.qt.video_seeker.VideoDecoderSubprocessManager', return_value=fake_mgr
+        ):
+            return VideoSeekerWorker(unique_id='cam0', video_path='cam0.mkv', toas=toas, fps=30.0)
+
+    def test_worker_decoding_transitions_no_flicker_and_timeout_clears(self):
+        frame = np.full((6, 8, 3), 20, dtype=np.uint8)
+        fake_mgr = _make_fake_mgr(read_head=50)
+        worker = self._create_worker(fake_mgr)
+        states: list[bool] = []
+        emitted: list[int] = []
+        worker.decoding_state_changed.connect(lambda _uid, state: states.append(state))
+        worker.frame_ready.connect(lambda _uid, fid, _toa, _img: emitted.append(fid))
+
+        gate = threading.Event()
+        second_started = threading.Event()
+        call_count = 0
+
+        def _controlled_wait(fid, timeout_s=2.5, should_abort=None):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                gate.wait(timeout=1.0)
+                return None if (should_abort and should_abort()) else (frame, fid / 30.0)
+            second_started.set()
+            return (frame, fid / 30.0)
+
+        fake_mgr.get_frame.return_value = None
+        fake_mgr.wait_for_frame.side_effect = _controlled_wait
+
+        worker.start()
+        try:
+            # First miss turns decoding ON
+            worker.request_frame(10, 10 / 30.0)
+            self.assertTrue(worker.is_decoding)
+
+            # Second miss while first is still running keeps decoding ON without flicker
+            worker.request_frame(11, 11 / 30.0)
+            self.assertTrue(worker.is_decoding)
+            gate.set()
+
+            elapsed = QtCore.QElapsedTimer()
+            elapsed.start()
+            while (not second_started.is_set() or not emitted or len(states) < 2) and elapsed.elapsed() < 1500:
+                self.app.processEvents()
+                QtCore.QThread.msleep(5)
+
+            self.assertFalse(worker.is_decoding)
+            self.assertEqual(emitted, [11])
+            self.assertEqual(states, [True, False])
+
+            # Timeout (res is None) must still clear decoding state
+            states.clear()
+            emitted.clear()
+            fake_mgr.wait_for_frame.side_effect = lambda *_a, **_kw: None
+            worker.request_frame(12, 12 / 30.0)
+            self.assertTrue(worker.is_decoding)
+            elapsed.restart()
+            while (worker.is_decoding or len(states) < 2) and elapsed.elapsed() < 1500:
+                self.app.processEvents()
+                QtCore.QThread.msleep(5)
+            self.assertFalse(worker.is_decoding)
+            self.assertEqual(states, [True, False])
+            self.assertEqual(emitted, [])
+        finally:
+            worker.stop()
+
+    def test_canvas_decoding_overlay_paints_only_with_interactive_chrome(self):
+        canvas = VideoCanvasWidget()
+        canvas.orig_video_width = 160.0
+        canvas.orig_video_height = 120.0
+        img = QtGui.QImage(160, 120, QtGui.QImage.Format.Format_RGB888)
+        img.fill(QtGui.QColor(220, 220, 220))
+        canvas.set_pixmap(QtGui.QPixmap.fromImage(img))
+
+        clean_off = canvas.render_to_image(width=160, height=120, include_interactive_chrome=True)
+        canvas.set_decoding(True)
+        self.assertTrue(canvas.is_decoding)
+        with_overlay = canvas.render_to_image(width=160, height=120, include_interactive_chrome=True)
+        without_chrome = canvas.render_to_image(width=160, height=120, include_interactive_chrome=False)
+
+        # Clean export without interactive chrome must match non-decoding frame
+        self.assertEqual(without_chrome.pixelColor(10, 10), clean_off.pixelColor(10, 10))
+        # Live render with overlay must darken background corner relative to clean frame
+        self.assertLess(with_overlay.pixelColor(10, 10).red(), clean_off.pixelColor(10, 10).red())
+
+        # Empty canvas (no pixmap yet) must still paint overlay without crashing
+        empty_canvas = VideoCanvasWidget()
+        empty_canvas.set_decoding(True)
+        empty_render = empty_canvas.render_to_image(width=160, height=120, include_interactive_chrome=True)
+        self.assertNotEqual(empty_render.pixelColor(80, 60), QtGui.QColor('#0b0c10'))
+
+    def test_grid_dock_per_camera_overlay_and_stale_false_guard(self):
+        pe = PlaybackEngine(min_toa_s=0.0, max_toa_s=10.0, fps=30.0)
+        dock = VideoGridDock(pe)
+        try:
+            toas = np.arange(30, dtype=np.float64) / 30.0
+            created = {}
+
+            def _make_worker(**kwargs):
+                w = self._create_worker(_make_fake_mgr())
+                w.unique_id = kwargs['unique_id']
+                w.start = lambda: None
+                w.stop = lambda: None
+                w.request_frame = lambda *_a, **_kw: None
+                created[kwargs['unique_id']] = w
+                return w
+
+            with mock.patch('pysioviz.qt.widgets.video_grid_dock.VideoSeekerWorker', side_effect=_make_worker):
+                dock.add_camera('camA', 'Cam A', 'a.mkv', toas, 0, 0)
+                dock.add_camera('camB', 'Cam B', 'b.mkv', toas, 0, 1)
+
+            vp_a = dock._viewports['camA']
+            vp_b = dock._viewports['camB']
+            worker_a = created['camA']
+
+            # Showing decoding on camA leaves camB unaffected
+            worker_a._is_decoding = True
+            dock._on_decoding_state_changed('camA', True)
+            self.assertTrue(vp_a.canvas.is_decoding)
+            self.assertFalse(vp_b.canvas.is_decoding)
+
+            # Stale queued False while worker_a.is_decoding is still True must be ignored
+            dock._on_decoding_state_changed('camA', False)
+            self.assertTrue(vp_a.canvas.is_decoding)
+
+            # Once worker_a finishes, False hides the overlay
+            worker_a._is_decoding = False
+            dock._on_decoding_state_changed('camA', False)
+            self.assertFalse(vp_a.canvas.is_decoding)
+        finally:
+            dock.stop_all()
 
 
 if __name__ == '__main__':

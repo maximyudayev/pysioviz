@@ -146,11 +146,17 @@ class EgocentricVideoDock(QtWidgets.QDockWidget):
             self.aspect_container.set_aspect_ratio(self._ego_worker.aspect_ratio)
 
         self._ego_worker.frame_ready.connect(self._on_ego_frame_ready)
+        self._ego_worker.decoding_state_changed.connect(self._on_ego_decoding_state_changed)
         self._ego_worker.start()
 
         # Initial frame request
         f_id = self._ego_worker.get_frame_for_toa(self.playback_engine.current_toa_s)
         self._ego_worker.request_frame(f_id, self.playback_engine.current_toa_s)
+
+    def _on_ego_decoding_state_changed(self, _uid: str, is_decoding: bool):
+        if self._ego_worker is not None and not is_decoding and self._ego_worker.is_decoding:
+            return
+        self.ego_canvas.set_decoding(is_decoding)
 
     def _on_time_changed(self, current_toa_s: float):
         if self._ego_worker is not None:
@@ -159,6 +165,8 @@ class EgocentricVideoDock(QtWidgets.QDockWidget):
 
     def _on_ego_frame_ready(self, _, frame_id: int, toa_s: float, image: QtGui.QImage):
         """Update viewport with specific glasses frame and exact modality timestamp."""
+        if self._ego_worker is None or not self._ego_worker.is_decoding:
+            self.ego_canvas.set_decoding(False)
         self._current_pixmap = QtGui.QPixmap.fromImage(image)
         self.ego_canvas.set_pixmap(self._current_pixmap)
 

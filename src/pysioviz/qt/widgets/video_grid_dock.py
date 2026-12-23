@@ -90,6 +90,14 @@ class VideoCanvasWidget(QtWidgets.QWidget):
     _ROI_TRASH_ICON_PEN = QtGui.QPen(QtGui.QColor('#fbcfe8'), 1.5, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin)
     _ROI_TRASH_HOVER_ICON_PEN = QtGui.QPen(QtGui.QColor('#ffffff'), 1.6, QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin)
 
+    # Semi-transparent "Decoding" overlay primitives
+    _DECODING_SCRIM_BRUSH = QtGui.QBrush(QtGui.QColor(11, 12, 16, 130))
+    _DECODING_BADGE_BRUSH = QtGui.QBrush(QtGui.QColor(18, 19, 28, 225))
+    _DECODING_BORDER_PEN = QtGui.QPen(QtGui.QColor('#38bdf8'), 1.2)
+    _DECODING_FONT = QtGui.QFont('Segoe UI', 10, QtGui.QFont.Weight.Bold)
+    _DECODING_FM = QtGui.QFontMetrics(_DECODING_FONT)
+    _DECODING_TEXT_PEN = QtGui.QPen(QtGui.QColor('#f1f5f9'))
+
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
         super().__init__(parent)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
@@ -98,6 +106,7 @@ class VideoCanvasWidget(QtWidgets.QWidget):
         self._pixmap: Optional[QtGui.QPixmap] = None
         self._current_overlay: Optional[FrameOverlayData] = None
         self._mask_info: Optional[Tuple[QtGui.QImage, float, float, float]] = None
+        self._is_decoding: bool = False
 
         # Display toggle states
         self.show_bbox: bool = True
@@ -156,6 +165,18 @@ class VideoCanvasWidget(QtWidgets.QWidget):
         """Update only the foreground segmentation mask (e.g. upon async background load)."""
         self._mask_info = mask_info
         self.update()
+
+    @property
+    def is_decoding(self) -> bool:
+        """Return True when the semi-transparent 'Decoding' overlay is active."""
+        return self._is_decoding
+
+    def set_decoding(self, decoding: bool):
+        """Show or hide the semi-transparent 'Decoding' overlay."""
+        state = bool(decoding)
+        if state != self._is_decoding:
+            self._is_decoding = state
+            self.update()
 
     def set_overlay_visibility(
         self,
@@ -533,6 +554,8 @@ class VideoCanvasWidget(QtWidgets.QWidget):
 
         transform = self._get_image_transform(w_canvas=w_canvas, h_canvas=h_canvas)
         if transform is None:
+            if include_interactive_chrome and self._is_decoding:
+                self._draw_decoding_overlay(painter, QtCore.QRectF(0, 0, w_canvas, h_canvas))
             return
 
         x, y, target_w, target_h, _, _, sx, sy = transform
@@ -761,6 +784,33 @@ class VideoCanvasWidget(QtWidgets.QWidget):
                 # Inner vertical slats
                 painter.drawLine(QtCore.QLineF(cx - 1.3, cy - 1.2, cx - 1.3, cy + 3.0))
                 painter.drawLine(QtCore.QLineF(cx + 1.3, cy - 1.2, cx + 1.3, cy + 3.0))
+
+        # 5. Semi-transparent "Decoding" overlay when background decoding lags navigation
+        if include_interactive_chrome and self._is_decoding:
+            self._draw_decoding_overlay(painter, QtCore.QRectF(x, y, target_w, target_h))
+
+    def _draw_decoding_overlay(self, painter: QtGui.QPainter, rect: QtCore.QRectF):
+        """Paint a semi-transparent dark scrim and centered 'Decoding' badge over `rect`."""
+        painter.fillRect(rect, self._DECODING_SCRIM_BRUSH)
+
+        text = 'Decoding'
+        text_rect = self._DECODING_FM.boundingRect(text)
+        pill_w = text_rect.width() + 28.0
+        pill_h = text_rect.height() + 12.0
+        pill_rect = QtCore.QRectF(
+            rect.center().x() - pill_w * 0.5,
+            rect.center().y() - pill_h * 0.5,
+            pill_w,
+            pill_h,
+        )
+
+        painter.setPen(self._DECODING_BORDER_PEN)
+        painter.setBrush(self._DECODING_BADGE_BRUSH)
+        painter.drawRoundedRect(pill_rect, 6.0, 6.0)
+
+        painter.setFont(self._DECODING_FONT)
+        painter.setPen(self._DECODING_TEXT_PEN)
+        painter.drawText(pill_rect, QtCore.Qt.AlignmentFlag.AlignCenter, text)
 
 
 class AspectRatioContainer(QtWidgets.QWidget):
@@ -1073,6 +1123,10 @@ class CameraViewportWidget(QtWidgets.QFrame):
     def set_expanded(self, expanded: bool):
         """Update expand/collapse icon state on this camera viewport."""
         self.expand_btn.set_expanded(expanded)
+
+    def set_decoding(self, decoding: bool):
+        """Show or hide the semi-transparent 'Decoding' overlay on this camera canvas."""
+        self.canvas.set_decoding(decoding)
 
     def is_expanded(self) -> bool:
         """Return True if this camera viewport is currently expanded."""
@@ -1965,6 +2019,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
             viewport.canvas.orig_video_height = float(worker._orig_height)
 
         worker.frame_ready.connect(self._on_frame_ready)
+        worker.decoding_state_changed.connect(self._on_decoding_state_changed)
         worker.start()
         self._workers[camera_id] = worker
 
@@ -1982,11 +2037,25 @@ class VideoGridDock(QtWidgets.QDockWidget):
                 self.overlay_manager.prefetch_for_frame(cam_id, frame_id)
             worker.request_frame(frame_id, current_toa_s)
 
+    def _on_decoding_state_changed(self, cam_id: str, is_decoding: bool):
+        """Show or hide the per-camera 'Decoding' overlay while guarding against stale queued False."""
+        viewport = self._viewports.get(cam_id)
+        worker = self._workers.get(cam_id)
+        if not viewport:
+            return
+        if worker is not None and not is_decoding and worker.is_decoding:
+            return
+        viewport.set_decoding(is_decoding)
+
     def _on_frame_ready(self, cam_id: str, frame_id: int, toa_s: float, image: QtGui.QImage):
         """Slot receiving asynchronously decoded frame with sensor-specific toa_s."""
         viewport = self._viewports.get(cam_id)
         if not viewport:
             return
+
+        worker = self._workers.get(cam_id)
+        if worker is None or not worker.is_decoding:
+            viewport.set_decoding(False)
 
         overlay_data: Optional[FrameOverlayData] = None
         mask_info: Optional[Tuple[QtGui.QImage, float, float, float]] = None

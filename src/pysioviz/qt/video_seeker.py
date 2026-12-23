@@ -19,6 +19,7 @@ class VideoSeekerWorker(QtCore.QThread):
     """Background worker fetching on-demand frames via subprocess and shared memory."""
 
     frame_ready = QtCore.pyqtSignal(str, int, float, QtGui.QImage)
+    decoding_state_changed = QtCore.pyqtSignal(str, bool)
 
     def __init__(
         self,
@@ -57,6 +58,7 @@ class VideoSeekerWorker(QtCore.QThread):
         self._cond = threading.Condition(self._lock)
         self._pending_request: Optional[Tuple[int, float, int]] = None
         self._request_seq: int = 0
+        self._is_decoding: bool = False
         self._running = True
 
         # Initialize background subprocess decoder with shared memory ring buffer
@@ -119,6 +121,26 @@ class VideoSeekerWorker(QtCore.QThread):
             return idx - 1
         return idx
 
+    @property
+    def is_decoding(self) -> bool:
+        """Return True while the latest frame request is still awaiting background decoding."""
+        with self._lock:
+            return self._is_decoding
+
+    def _set_decoding(self, decoding: bool, req_seq: Optional[int] = None) -> bool:
+        """Update decoding flag (optionally only if `req_seq` is still current) and emit on change."""
+        emit_state: Optional[bool] = None
+        with self._lock:
+            if req_seq is not None and self._request_seq != req_seq:
+                return False
+            state = bool(decoding)
+            if state != self._is_decoding:
+                self._is_decoding = state
+                emit_state = state
+        if emit_state is not None:
+            self.decoding_state_changed.emit(self.unique_id, emit_state)
+        return True
+
     def _is_request_stale(self, req_seq: int) -> bool:
         with self._lock:
             return (not self._running) or (self._request_seq != req_seq)
@@ -154,6 +176,7 @@ class VideoSeekerWorker(QtCore.QThread):
         # Fast path: check if frame is already present in shared memory circular buffer
         cached = self._decoder_mgr.get_frame(frame_id)
         if cached is not None:
+            self._set_decoding(False, req_seq=req_seq)
             frame_arr, actual_toa = cached
             h, w = frame_arr.shape[:2]
             image = QtGui.QImage(
@@ -167,10 +190,14 @@ class VideoSeekerWorker(QtCore.QThread):
             return
 
         # Slow path: queue seek request to worker thread
+        queued = False
         with self._lock:
             if self._request_seq == req_seq:
                 self._pending_request = (frame_id, toa_s, req_seq)
                 self._cond.notify()
+                queued = True
+        if queued:
+            self._set_decoding(True, req_seq=req_seq)
 
     def run(self):
         """Worker thread processing cache-miss seek requests."""
@@ -201,6 +228,7 @@ class VideoSeekerWorker(QtCore.QThread):
                 )
 
             if res is not None and not self._is_request_stale(req_seq):
+                self._set_decoding(False, req_seq=req_seq)
                 frame_arr, actual_toa = res
                 h, w = frame_arr.shape[:2]
                 image = QtGui.QImage(
@@ -211,6 +239,9 @@ class VideoSeekerWorker(QtCore.QThread):
                     QtGui.QImage.Format.Format_RGB888,
                 ).copy()
                 self.frame_ready.emit(self.unique_id, target_frame_id, actual_toa, image)
+            elif not self._is_request_stale(req_seq):
+                # Clear overlay on timeout so the indicator never sticks indefinitely
+                self._set_decoding(False, req_seq=req_seq)
 
     def stop(self):
         """Signal thread to terminate and stop decoder subprocess."""
