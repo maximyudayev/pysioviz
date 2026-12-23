@@ -71,16 +71,20 @@ class SharedVideoCircularBuffer:
         slot_toas: Any,
         slot_valid: Any,
         lock: Any,
+        copy: bool = False,
     ) -> Optional[Tuple[np.ndarray, float]]:
         """O(1) lookup of a frame in the circular buffer.
 
-        Returns (frame_view, toa_s) if available and valid, else None.
+        Returns (frame_arr, toa_s) if available and valid, else None.
+        When `copy=True`, copies frame data while holding `lock` so the
+        writer cannot overwrite the slot concurrently.
         """
         slot_idx = frame_id % self.buf_len
         with lock:
             if slot_fids[slot_idx] == frame_id and slot_valid[slot_idx] == 1:
                 toa_s = float(slot_toas[slot_idx])
-                return self.frames[slot_idx], toa_s
+                arr = self.frames[slot_idx].copy() if copy else self.frames[slot_idx]
+                return arr, toa_s
         return None
 
     def close(self):
@@ -120,6 +124,7 @@ def _video_decoder_worker_entry(
     new_frame_event: Any,
     metadata_lock: Any,
     hwaccel: Optional[str] = None,
+    history_len: int = 0,
 ):
     """Subprocess main loop: streams FFmpeg raw RGB frames into shared memory."""
     try:
@@ -130,6 +135,8 @@ def _video_decoder_worker_entry(
         print(f'[VideoDecoderSubprocess] Init error: {e}', flush=True)
         return
 
+    clamped_history_len = max(0, min(int(history_len), buf_len - 1))
+    prefetch_len = max(1, buf_len - clamped_history_len)
     toas_len = len(toas_arr) if toas_arr is not None else 0
     ffmpeg_proc: Optional[subprocess.Popen] = None
     cur_fid = 0
@@ -138,7 +145,7 @@ def _video_decoder_worker_entry(
     try:
         while running:
             # 1. Check commands, collapsing rapid seek requests
-            seek_target = None
+            seek_request: Optional[Tuple[int, int]] = None
             while not cmd_queue.empty():
                 try:
                     cmd, arg = cmd_queue.get_nowait()
@@ -146,7 +153,13 @@ def _video_decoder_worker_entry(
                         running = False
                         break
                     elif cmd == 'seek':
-                        seek_target = int(arg)
+                        if isinstance(arg, tuple):
+                            seek_start = max(0, int(arg[0]))
+                            rh_target = max(seek_start, int(arg[1]))
+                            seek_request = (seek_start, rh_target)
+                        else:
+                            seek_start = max(0, int(arg))
+                            seek_request = (seek_start, seek_start)
                 except Empty:
                     break
                 except Exception:
@@ -156,7 +169,8 @@ def _video_decoder_worker_entry(
                 break
 
             # 2. Handle seek request
-            if seek_target is not None:
+            if seek_request is not None:
+                seek_start, rh_target = seek_request
                 if ffmpeg_proc is not None:
                     try:
                         ffmpeg_proc.kill()
@@ -165,13 +179,14 @@ def _video_decoder_worker_entry(
                         pass
                     ffmpeg_proc = None
 
-                cur_fid = max(0, seek_target)
+                cur_fid = seek_start
 
-                # Invalidate buffer slots
+                # Invalidate buffer slots and anchor read_head atomically
                 with metadata_lock:
                     for i in range(buf_len):
                         slot_valid[i] = 0
                         slot_fids[i] = -1
+                    read_head.value = rh_target
 
                 # Calculate relative start timestamp in video file (0.0 at file start)
                 start_s = max(0.0, cur_fid / fps)
@@ -207,14 +222,21 @@ def _video_decoder_worker_entry(
 
             # 3. Stream frames if FFmpeg is active
             if ffmpeg_proc is not None:
-                # Backpressure: don't get more than buf_len ahead of read_head
+                slot_idx = cur_fid % buf_len
+                # Backpressure: reserve `clamped_history_len` slots behind read_head
+                # and invalidate the target slot before writing so readers never tear.
                 with metadata_lock:
                     rh = read_head.value
-                if (cur_fid - rh) >= buf_len:
+                    if (cur_fid - rh) >= prefetch_len:
+                        can_write = False
+                    else:
+                        slot_valid[slot_idx] = 0
+                        slot_fids[slot_idx] = -1
+                        can_write = True
+                if not can_write:
                     time.sleep(0.005)
                     continue
 
-                slot_idx = cur_fid % buf_len
                 view = memoryview(frames[slot_idx])
                 try:
                     nread = ffmpeg_proc.stdout.readinto(view)
@@ -238,7 +260,9 @@ def _video_decoder_worker_entry(
                             flush=True,
                         )
                         hwaccel = None
-                        cmd_queue.put(('seek', cur_fid))
+                        with metadata_lock:
+                            rh_cur = read_head.value
+                        cmd_queue.put(('seek', (cur_fid, max(cur_fid, rh_cur))))
                         ffmpeg_proc = None
                         continue
                     ffmpeg_proc = None
@@ -330,6 +354,7 @@ class VideoDecoderSubprocessManager:
         hwaccel: Optional[Union[str, HwAccelEnum]] = None,
         target_height: Optional[int] = 480,
         target_width: Optional[int] = None,
+        history_len: int = 0,
     ):
         self.unique_id = unique_id
         self.video_path = video_path
@@ -337,7 +362,9 @@ class VideoDecoderSubprocessManager:
         self.fps = float(fps)
         self.orig_width = int(width)
         self.orig_height = int(height)
-        self.buf_len = int(buf_len)
+        self.buf_len = max(1, int(buf_len))
+        self.history_len = max(0, min(int(history_len), self.buf_len - 1))
+        self.prefetch_len = self.buf_len - self.history_len
         if isinstance(hwaccel, HwAccelEnum):
             self.hwaccel: Optional[str] = hwaccel.value
         else:
@@ -398,6 +425,7 @@ class VideoDecoderSubprocessManager:
                 self.new_frame_event,
                 self.metadata_lock,
                 self.hwaccel,
+                self.history_len,
             ),
             daemon=True,
         )
@@ -405,34 +433,58 @@ class VideoDecoderSubprocessManager:
         # Pre-seed buffer from frame 0
         self.request_seek(0)
 
-    def request_seek(self, frame_id: int):
-        """Request the decoding subprocess to seek to target frame."""
+    def get_read_head(self) -> int:
+        """Return the current anchored read head frame index."""
         with self.metadata_lock:
-            self.read_head.value = frame_id
-        self.cmd_queue.put(('seek', frame_id))
+            return int(self.read_head.value)
 
-    def get_frame(self, frame_id: int) -> Optional[Tuple[np.ndarray, float]]:
-        """Instant O(1) lookup of a frame from shared memory."""
+    def request_seek(self, frame_id: int, read_head_target: Optional[int] = None):
+        """Request the decoding subprocess to seek to `frame_id`.
+
+        When `read_head_target` is provided (e.g. backward pre-roll seeks), decoding starts
+        at `frame_id` while backpressure anchors around `read_head_target >= frame_id`.
+        """
+        seek_start = max(0, int(frame_id))
+        rh_target = seek_start if read_head_target is None else max(seek_start, int(read_head_target))
         with self.metadata_lock:
-            self.read_head.value = frame_id
-        return self.buffer.get_frame(
-            frame_id=frame_id,
-            slot_fids=self.slot_fids,
-            slot_toas=self.slot_toas,
-            slot_valid=self.slot_valid,
-            lock=self.metadata_lock,
-        )
+            self.read_head.value = rh_target
+        self.cmd_queue.put(('seek', (seek_start, rh_target)))
 
-    def wait_for_frame(self, frame_id: int, timeout_s: float = 0.5) -> Optional[Tuple[np.ndarray, float]]:
-        """Wait for frame to be decoded, or return None on timeout."""
+    def get_frame(self, frame_id: int, copy: bool = True) -> Optional[Tuple[np.ndarray, float]]:
+        """Instant O(1) lookup of a frame from shared memory.
+
+        Updates `read_head` only on cache hit so pending seeks are not raced by
+        premature forward decoding.
+        """
+        slot_idx = frame_id % self.buf_len
+        with self.metadata_lock:
+            if self.slot_fids[slot_idx] == frame_id and self.slot_valid[slot_idx] == 1:
+                self.read_head.value = frame_id
+                toa_s = float(self.slot_toas[slot_idx])
+                arr = self.buffer.frames[slot_idx].copy() if copy else self.buffer.frames[slot_idx]
+                return arr, toa_s
+        return None
+
+    def wait_for_frame(
+        self,
+        frame_id: int,
+        timeout_s: float = 0.5,
+        copy: bool = True,
+        should_abort: Optional[Callable[[], bool]] = None,
+    ) -> Optional[Tuple[np.ndarray, float]]:
+        """Wait for frame to be decoded, or return None on timeout/abort."""
         start_t = time.perf_counter()
         while (time.perf_counter() - start_t) < timeout_s:
-            res = self.get_frame(frame_id)
+            if should_abort is not None and should_abort():
+                return None
+            res = self.get_frame(frame_id, copy=copy)
             if res is not None:
                 return res
             self.new_frame_event.wait(timeout=0.02)
             self.new_frame_event.clear()
-        return self.get_frame(frame_id)
+        if should_abort is not None and should_abort():
+            return None
+        return self.get_frame(frame_id, copy=copy)
 
     def stop(self):
         """Terminate decoding subprocess and release shared memory."""

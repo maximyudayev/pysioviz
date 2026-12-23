@@ -28,6 +28,7 @@ class VideoSeekerWorker(QtCore.QThread):
         fps: float = 30.0,
         hwaccel: Optional[Union[str, HwAccelEnum]] = None,
         prefetch_window_s: float = 2.0,
+        history_window_s: float = 1.0,
         target_height: Optional[int] = 720,
         target_width: Optional[int] = None,
         parent: Optional[QtCore.QObject] = None,
@@ -45,12 +46,17 @@ class VideoSeekerWorker(QtCore.QThread):
         if len(self.toas) > 0:
             self._total_frames = max(self._total_frames, len(self.toas))
 
-        self._prefetch_window_s = prefetch_window_s
-        self._buf_len = max(30, round(self._fps * self._prefetch_window_s))
+        self._prefetch_window_s = max(0.0, float(prefetch_window_s))
+        self._history_window_s = max(0.0, float(history_window_s))
+        self._prefetch_len = max(30, round(self._fps * self._prefetch_window_s))
+        self._history_len = max(0, round(self._fps * self._history_window_s))
+        self._buf_len = self._history_len + self._prefetch_len
+        self._back_seek_preroll = min(self._history_len, round(self._fps * 1.0))
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._pending_request: Optional[Tuple[int, float]] = None
+        self._pending_request: Optional[Tuple[int, float, int]] = None
+        self._request_seq: int = 0
         self._running = True
 
         # Initialize background subprocess decoder with shared memory ring buffer
@@ -65,6 +71,7 @@ class VideoSeekerWorker(QtCore.QThread):
             hwaccel=self.hwaccel,
             target_height=target_height,
             target_width=target_width,
+            history_len=self._history_len,
         )
         self._width = self._decoder_mgr.width
         self._height = self._decoder_mgr.height
@@ -112,11 +119,38 @@ class VideoSeekerWorker(QtCore.QThread):
             return idx - 1
         return idx
 
+    def _is_request_stale(self, req_seq: int) -> bool:
+        with self._lock:
+            return (not self._running) or (self._request_seq != req_seq)
+
+    def _compute_seek_start(self, target_frame_id: int) -> Tuple[int, Optional[int]]:
+        """Compute `(seek_start, read_head_target)` with smart backward pre-roll.
+
+        When a cache miss is a small backward move near the retained history window,
+        starts FFmpeg earlier so repeated backward steps remain cached without
+        relaunching FFmpeg per frame. Far jumps seek directly to `target_frame_id`.
+        """
+        target = max(0, int(target_frame_id))
+        if self._history_len <= 0 or self._back_seek_preroll <= 0 or target == 0:
+            return target, None
+
+        current_rh = self._decoder_mgr.get_read_head()
+        back_dist = current_rh - target
+        max_preroll_dist = self._history_len + self._back_seek_preroll
+        if 0 < back_dist <= max_preroll_dist:
+            seek_start = max(0, target - self._back_seek_preroll)
+            return seek_start, target
+        return target, None
+
     def request_frame(self, frame_id: int, toa_s: float):
         """Request frame retrieval. Fast O(1) cache hit path returns instantly;
 
         cache misses are queued to the worker thread without blocking caller.
         """
+        with self._lock:
+            self._request_seq += 1
+            req_seq = self._request_seq
+
         # Fast path: check if frame is already present in shared memory circular buffer
         cached = self._decoder_mgr.get_frame(frame_id)
         if cached is not None:
@@ -134,8 +168,9 @@ class VideoSeekerWorker(QtCore.QThread):
 
         # Slow path: queue seek request to worker thread
         with self._lock:
-            self._pending_request = (frame_id, toa_s)
-            self._cond.notify()
+            if self._request_seq == req_seq:
+                self._pending_request = (frame_id, toa_s, req_seq)
+                self._cond.notify()
 
     def run(self):
         """Worker thread processing cache-miss seek requests."""
@@ -147,13 +182,25 @@ class VideoSeekerWorker(QtCore.QThread):
                 if not self._running:
                     break
 
-                target_frame_id, target_toa_s = self._pending_request
+                target_frame_id, _target_toa_s, req_seq = self._pending_request
                 self._pending_request = None
 
-            # Request seek from decoder subprocess
-            self._decoder_mgr.request_seek(target_frame_id)
-            res = self._decoder_mgr.wait_for_frame(target_frame_id, timeout_s=2.5)
-            if res is not None:
+            if self._is_request_stale(req_seq):
+                continue
+
+            # Re-check cache in case the decoder subprocess produced this frame
+            # between request_frame() and the worker waking up.
+            res = self._decoder_mgr.get_frame(target_frame_id)
+            if res is None:
+                seek_start, rh_target = self._compute_seek_start(target_frame_id)
+                self._decoder_mgr.request_seek(seek_start, read_head_target=rh_target)
+                res = self._decoder_mgr.wait_for_frame(
+                    target_frame_id,
+                    timeout_s=2.5,
+                    should_abort=lambda seq=req_seq: self._is_request_stale(seq),
+                )
+
+            if res is not None and not self._is_request_stale(req_seq):
                 frame_arr, actual_toa = res
                 h, w = frame_arr.shape[:2]
                 image = QtGui.QImage(

@@ -3,7 +3,7 @@ name: pysioviz-analyze
 description: Navigate PysioViz live or headlessly to extract synchronized multimodal snapshots (2x2 video grid, per-camera high-res frames, 3D pose) and pipeline telemetry for post-mortem failure root-cause analysis, and inspect or update timeline transitions, AOIs, and notes.
 ---
 
-# PysioViz Post-Mortem Multimodal Analysis
+# PysioViz Multimodal Analysis
 
 Use `pysioviz-agent` to inspect a live PysioViz desktop session (co-browsing alongside the user) or an offscreen headless PysioViz session with pixel-identical pipeline overlays and exact numeric telemetry.
 
