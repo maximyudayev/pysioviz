@@ -7,23 +7,29 @@ description: Navigate PysioViz live or headlessly to extract synchronized multim
 
 Use `pysioviz-agent` to inspect a live PysioViz desktop session (co-browsing alongside the user) or an offscreen headless PysioViz session with pixel-identical pipeline overlays and exact numeric telemetry.
 
-## 1. Connect or Launch
+## 1. Choose & Enforce the Execution Regime (Live vs. Headless)
 
-First check whether the user already has a live PysioViz session running with the agent bridge enabled:
+Always be explicit about which regime you are operating in—**never silently fall back to `--headless` when the user expects live co-browsing in their visible GUI**.
+
+### Regime A: Live Co-Browsing (Visible Desktop GUI)
+Use when collaborating interactively with the user (they want to see the playhead, overlays, and annotations update in real time, or want you to inspect their current timestamp):
 
 ```bash
-uv run pysioviz-agent status
+uv run pysioviz-agent --mode live status
 ```
 
-- `pysioviz-agent` automatically discovers the active server from `--url`, `PYSIOVIZ_AGENT_URL`, or `~/.pysioviz/agent_server.json`.
-- If the user wants to co-browse live, ask them to launch PysioViz with `--agent-port 8765` (or any port).
-- If no live session is running and you need headless batch inspection (with selectable decode & render resolution):
+- Live GUI instances started with `--agent-port 8765` (or via VS Code's `Debug GUI (Agent Bridge)` config) automatically register in `~/.pysioviz/agent_server.json`.
+- Always pass `--mode live` to fail fast if no live GUI bridge is reachable; if unreachable, ask the user to launch PysioViz with `--agent-port 8765` rather than spawning a hidden headless process.
+
+### Regime B: Headless Batch / High-Resolution Offline Mode
+Use for unattended sweeps, CI, or full-resolution extraction without disturbing the desktop:
 
 ```bash
 uv run pysioviz --headless --base-path "<session_dir>" --pipeline-dir "<pipeline_dir>" --target-height 1080 --headless-width 2560 --headless-height 1440
 ```
 
-Read the printed `PYSIOVIZ_AGENT_URL=http://127.0.0.1:<port>` line (or let `pysioviz-agent` auto-discover it).
+- `--headless` intentionally does **not** overwrite `~/.pysioviz/agent_server.json` so it can never hijack a live GUI session.
+- Capture the printed `PYSIOVIZ_AGENT_URL=http://127.0.0.1:<port>` line and pass `--url <url> --mode headless` to every `pysioviz-agent` command.
 
 ## 2. Locate Candidate Failure Windows
 
@@ -61,6 +67,17 @@ Tips:
   uv run pysioviz-agent step 1
   uv run pysioviz-agent step -1
   ```
+- Control continuous real-time playback directly (on user request or while inspecting live motion):
+  ```bash
+  uv run pysioviz-agent play                         # start/resume continuous playback
+  uv run pysioviz-agent play --speed 2.0             # resume at 2x speed
+  uv run pysioviz-agent play --until-rel-s 555.5     # play live and auto-pause at rel_s=555.5
+  uv run pysioviz-agent play --duration-s 3.0 --wait # play 3s of timeline, then return paused
+  uv run pysioviz-agent pause --wait                 # pause playback and wait for frames to settle
+  uv run pysioviz-agent toggle-play                  # toggle play/pause
+  uv run pysioviz-agent speed 0.5                    # change speed without changing play state
+  ```
+  Always pause (or pass an explicit `--rel-s` / `--frame` to `snapshot`, which auto-pauses) before capturing deterministic frame-aligned snapshots.
 
 ## 4. Correlate Visual Evidence with Telemetry
 

@@ -191,6 +191,8 @@ def main(argv: list[str] | None = None):
         target_height=args.target_height,
     )
 
+    window._is_headless = bool(args.headless)
+
     if args.no_masks:
         if hasattr(window, 'video_grid_dock'):
             window.video_grid_dock.set_overlay_visibility(show_mask=False)
@@ -211,7 +213,12 @@ def main(argv: list[str] | None = None):
         from pysioviz.agent import AgentBridgeServer, AgentController
 
         controller = AgentController(window)
-        agent_server = AgentBridgeServer(controller, port=agent_port)
+        # Never let a background --headless run clobber a live GUI's discovery file
+        agent_server = AgentBridgeServer(
+            controller,
+            port=agent_port,
+            write_discovery=not args.headless,
+        )
         agent_url = agent_server.start()
         if hasattr(window, 'attach_agent_server'):
             window.attach_agent_server(agent_server)

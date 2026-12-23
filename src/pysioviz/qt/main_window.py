@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 import numpy as np
 import h5py
 
@@ -845,6 +845,120 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
     def attach_agent_server(self, server) -> None:
         """Attach an AgentBridgeServer instance so it stops cleanly when the window closes."""
         self._agent_server = server
+
+    def resolve_timestamp(
+        self,
+        *,
+        toa_s: Optional[float] = None,
+        rel_s: Optional[float] = None,
+        frame_idx: Optional[int] = None,
+        cam_id: Optional[str] = None,
+    ) -> Optional[float]:
+        """Resolve an absolute `toa_s`, relative `rel_s`, or camera `(frame_idx, cam_id)` into `toa_s`."""
+        pe = self.playback_engine
+        if toa_s is not None:
+            return float(toa_s)
+        if rel_s is not None:
+            return float(pe.min_toa_s + float(rel_s))
+        if frame_idx is not None:
+            fid = int(frame_idx)
+            workers = self.video_grid_dock._workers
+            if not workers:
+                raise ValueError('No cameras loaded to resolve frame_idx.')
+            target_cam = str(cam_id) if cam_id is not None else self.video_grid_dock._camera_order[0]
+            worker = workers.get(target_cam)
+            if worker is None:
+                raise ValueError(f'Unknown camera_id {target_cam!r}; available: {list(workers.keys())}')
+            if len(worker.toas) == 0:
+                raise ValueError(f'Camera {target_cam!r} has no toa_s timestamps.')
+            clamped = max(0, min(len(worker.toas) - 1, fid))
+            return float(worker.toas[clamped])
+        return None
+
+    def play_to(
+        self,
+        *,
+        toa_s: Optional[float] = None,
+        rel_s: Optional[float] = None,
+        frame_idx: Optional[int] = None,
+        cam_id: Optional[str] = None,
+        duration_s: Optional[float] = None,
+        speed: Optional[float] = None,
+        start_toa_s: Optional[float] = None,
+        start_rel_s: Optional[float] = None,
+        start_frame_idx: Optional[int] = None,
+        start_cam_id: Optional[str] = None,
+    ) -> float:
+        """Internal programmatic API to play smoothly to a target timestamp or camera frame and stop.
+
+        Non-blocking by default: returns the resolved target `toa_s` immediately while the
+        Qt timer drives playback to the exact target and pauses itself with zero overshoot.
+        If the resolved target is earlier than the current timestamp, seeks backward to it.
+        """
+        pe = self.playback_engine
+        start_resolved = self.resolve_timestamp(
+            toa_s=start_toa_s,
+            rel_s=start_rel_s,
+            frame_idx=start_frame_idx,
+            cam_id=start_cam_id,
+        )
+        if start_resolved is not None:
+            pe.pause()
+            pe.set_time(start_resolved)
+
+        target_resolved = self.resolve_timestamp(
+            toa_s=toa_s,
+            rel_s=rel_s,
+            frame_idx=frame_idx,
+            cam_id=cam_id,
+        )
+        if target_resolved is None and duration_s is not None:
+            dur = float(duration_s)
+            if dur <= 0.0:
+                raise ValueError('duration_s must be positive.')
+            target_resolved = float(pe.current_toa_s + dur)
+
+        if target_resolved is None:
+            raise ValueError('play_to requires one of: toa_s, rel_s, frame_idx, or duration_s.')
+
+        return pe.play_to(target_resolved, speed=speed)
+
+    def wait_for_play_target(self, timeout_s: float = 30.0) -> Tuple[bool, str, float]:
+        """Event-driven wait until an active `play_to` finishes, is cancelled, or times out."""
+        pe = self.playback_engine
+        if pe.stop_target_toa_s is None and not pe.is_playing:
+            return True, 'reached', float(pe.current_toa_s)
+
+        outcome = {'reached': False, 'status': 'timeout'}
+        loop = QtCore.QEventLoop()
+        timer = QtCore.QTimer()
+        timer.setSingleShot(True)
+
+        def _on_reached(_toa: float):
+            outcome['reached'] = True
+            outcome['status'] = 'reached'
+            if loop.isRunning():
+                loop.quit()
+
+        def _on_cancelled(_toa: float):
+            outcome['reached'] = False
+            outcome['status'] = 'cancelled'
+            if loop.isRunning():
+                loop.quit()
+
+        pe.target_reached.connect(_on_reached)
+        pe.target_cancelled.connect(_on_cancelled)
+        timer.timeout.connect(loop.quit)
+        timer.start(max(1, int(float(timeout_s) * 1000)))
+        if pe.stop_target_toa_s is not None and pe.is_playing:
+            loop.exec()
+        timer.stop()
+        for sig, slot in ((pe.target_reached, _on_reached), (pe.target_cancelled, _on_cancelled)):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        return bool(outcome['reached']), str(outcome['status']), float(pe.current_toa_s)
 
     def closeEvent(self, event: QtGui.QCloseEvent):
         """Confirm exit if unsaved progress exists, then cleanly stop worker threads."""

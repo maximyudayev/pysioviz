@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -32,6 +33,11 @@ class AgentController(QtCore.QObject):
         )
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             'status': self._handle_status,
+            'play': self._handle_play,
+            'play_to': self._handle_play_to,
+            'pause': self._handle_pause,
+            'toggle_play': self._handle_toggle_play,
+            'speed': self._handle_speed,
             'seek': self._handle_seek,
             'step': self._handle_step,
             'overlays': self._handle_overlays,
@@ -82,27 +88,20 @@ class AgentController(QtCore.QObject):
     # ------------------------------------------------------------------
     # Timebase resolution helpers
     # ------------------------------------------------------------------
-    def _resolve_toa(self, params: Dict[str, Any], toa_key: str = 'toa_s', rel_key: str = 'rel_s') -> Optional[float]:
-        pe = self.window.playback_engine
-        if params.get(toa_key) is not None:
-            return float(params[toa_key])
-        if params.get(rel_key) is not None:
-            return float(pe.min_toa_s + float(params[rel_key]))
-        if params.get('frame_idx') is not None:
-            fid = int(params['frame_idx'])
-            cam_id = params.get('cam_id')
-            workers = self.window.video_grid_dock._workers
-            if not workers:
-                raise ValueError('No cameras loaded to resolve frame_idx.')
-            target_cam = str(cam_id) if cam_id is not None else self.window.video_grid_dock._camera_order[0]
-            worker = workers.get(target_cam)
-            if worker is None:
-                raise ValueError(f'Unknown camera_id {target_cam!r}; available: {list(workers.keys())}')
-            if len(worker.toas) == 0:
-                raise ValueError(f'Camera {target_cam!r} has no toa_s timestamps.')
-            clamped = max(0, min(len(worker.toas) - 1, fid))
-            return float(worker.toas[clamped])
-        return None
+    def _resolve_toa(
+        self,
+        params: Dict[str, Any],
+        toa_key: str = 'toa_s',
+        rel_key: str = 'rel_s',
+        frame_key: Optional[str] = 'frame_idx',
+        cam_key: Optional[str] = 'cam_id',
+    ) -> Optional[float]:
+        return self.window.resolve_timestamp(
+            toa_s=params.get(toa_key),
+            rel_s=params.get(rel_key),
+            frame_idx=params.get(frame_key) if frame_key is not None else None,
+            cam_id=params.get(cam_key) if cam_key is not None else None,
+        )
 
     def _overlay_flags(self) -> Dict[str, bool]:
         mgr = self.window.overlay_manager
@@ -129,7 +128,10 @@ class AgentController(QtCore.QObject):
         pe = self.window.playback_engine
         vgd = self.window.video_grid_dock
         p3d = self.window.pose_3d_dock
+        is_headless = bool(getattr(self.window, '_is_headless', False))
         return {
+            'mode': 'headless' if is_headless else 'live',
+            'pid': os.getpid(),
             'session_path': getattr(self.window, 'session_path', None),
             'min_toa_s': float(pe.min_toa_s),
             'max_toa_s': float(pe.max_toa_s),
@@ -138,6 +140,7 @@ class AgentController(QtCore.QObject):
             'duration_s': float(pe.duration_s),
             'is_playing': bool(pe.is_playing),
             'speed': float(pe.speed),
+            'stop_target_toa_s': float(pe.stop_target_toa_s) if pe.stop_target_toa_s is not None else None,
             'target_height': self.window.target_height,
             'cameras': list(vgd._camera_order),
             'expanded_camera_id': vgd.expanded_camera_id,
@@ -149,6 +152,123 @@ class AgentController(QtCore.QObject):
             'transitions_count': len(self.window.timeline_dock._intervals),
             'aois_count': vgd.added_aoi_count,
         }
+
+    def _playback_state_dict(self) -> Dict[str, Any]:
+        pe = self.window.playback_engine
+        stop_toa = float(pe.stop_target_toa_s) if pe.stop_target_toa_s is not None else None
+        return {
+            'is_playing': bool(pe.is_playing),
+            'speed': float(pe.speed),
+            'current_toa_s': float(pe.current_toa_s),
+            'elapsed_s': float(pe.elapsed_s),
+            'stop_toa_s': stop_toa,
+            'stop_target_toa_s': stop_toa,
+        }
+
+    def _handle_play(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        pe = self.window.playback_engine
+
+        has_stop_target = any(
+            params.get(k) is not None
+            for k in ('until_toa_s', 'until_rel_s', 'until_frame_idx', 'duration_s')
+        )
+        if has_stop_target:
+            target_toa = self.window.play_to(
+                toa_s=params.get('until_toa_s'),
+                rel_s=params.get('until_rel_s'),
+                frame_idx=params.get('until_frame_idx'),
+                cam_id=params.get('until_cam_id') or params.get('cam_id'),
+                duration_s=params.get('duration_s'),
+                speed=params.get('speed'),
+                start_toa_s=params.get('toa_s'),
+                start_rel_s=params.get('rel_s'),
+                start_frame_idx=params.get('frame_idx'),
+                start_cam_id=params.get('cam_id'),
+            )
+            out = self._playback_state_dict()
+            out['target_toa_s'] = float(target_toa)
+            if bool(params.get('wait', False)):
+                reached, status, _ = self.window.wait_for_play_target(
+                    timeout_s=float(params.get('timeout_s', 25.0))
+                )
+                out = self._playback_state_dict()
+                out['target_toa_s'] = float(target_toa)
+                out['reached'] = reached
+                out['wait_status'] = status
+            return out
+
+        if params.get('speed') is not None:
+            pe.set_speed(float(params['speed']))
+
+        start_toa = self._resolve_toa(params)
+        if start_toa is not None:
+            pe.pause()
+            pe.set_time(start_toa)
+
+        pe.play()
+        return self._playback_state_dict()
+
+    def _handle_play_to(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        target_toa = self.window.play_to(
+            toa_s=params.get('toa_s'),
+            rel_s=params.get('rel_s'),
+            frame_idx=params.get('frame_idx'),
+            cam_id=params.get('cam_id'),
+            duration_s=params.get('duration_s'),
+            speed=params.get('speed'),
+            start_toa_s=params.get('start_toa_s'),
+            start_rel_s=params.get('start_rel_s'),
+            start_frame_idx=params.get('start_frame_idx'),
+            start_cam_id=params.get('start_cam_id'),
+        )
+        out = self._playback_state_dict()
+        out['target_toa_s'] = float(target_toa)
+        if bool(params.get('wait', False)):
+            reached, status, _ = self.window.wait_for_play_target(
+                timeout_s=float(params.get('timeout_s', 25.0))
+            )
+            settlement = None
+            if bool(params.get('settle_on_arrival', True)):
+                settlement = self.window.video_grid_dock.wait_for_frames_settled(
+                    target_toa_s=self.window.playback_engine.current_toa_s,
+                    timeout_s=float(params.get('settle_timeout_s', 3.0)),
+                    resolve_masks=bool(params.get('resolve_masks', True)),
+                )
+            out = self._playback_state_dict()
+            out['target_toa_s'] = float(target_toa)
+            out['reached'] = reached
+            out['wait_status'] = status
+            if settlement is not None:
+                out['settlement'] = settlement
+        return out
+
+    def _handle_pause(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        pe = self.window.playback_engine
+        pe.pause()
+        settlement = None
+        if bool(params.get('wait', False)):
+            settlement = self.window.video_grid_dock.wait_for_frames_settled(
+                target_toa_s=pe.current_toa_s,
+                timeout_s=float(params.get('timeout_s', 3.0)),
+                resolve_masks=bool(params.get('resolve_masks', True)),
+            )
+        out = self._playback_state_dict()
+        if settlement is not None:
+            out['settlement'] = settlement
+        return out
+
+    def _handle_toggle_play(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        self.window.playback_engine.toggle_play()
+        return self._playback_state_dict()
+
+    def _handle_speed(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        if params.get('speed') is None:
+            raise ValueError('speed requires `speed` (positive float, e.g. 0.5, 1.0, 2.0).')
+        speed = float(params['speed'])
+        if speed <= 0.0:
+            raise ValueError('speed must be positive.')
+        self.window.playback_engine.set_speed(speed)
+        return self._playback_state_dict()
 
     def _handle_seek(self, params: Dict[str, Any]) -> Dict[str, Any]:
         target_toa = self._resolve_toa(params)

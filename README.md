@@ -16,6 +16,10 @@ Locally run dashboard for visualization, inspection and annotation of realtime p
   <img src="images/gui.gif" alt="Overview of the annotation UI" />
 </p>
 
+## Documentation
+See the [docs/](docs/) folder for architecture and integration guides:
+- [Agent & MCP Automation Architecture](docs/mcp_architecture.md) — in-process localhost bridge, live vs. headless regimes, native `play_to` playback semantics, and token-usage guidance for blocking vs. non-blocking agent calls.
+
 ## Installation
 ### GUI
 1. Clone the repository

@@ -376,6 +376,152 @@ class TestAgentBridge(unittest.TestCase):
                 server.stop()
                 window.close()
 
+    def test_play_pause_toggle_speed_and_auto_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            window, _ctrl, server, url, _disc = self._create_window_with_bridge(tmp)
+            try:
+                # Set speed via HTTP
+                sp = self._run_http_in_background(
+                    lambda: _http_json(f'{url}/speed', 'POST', {'speed': 2.0})
+                )
+                self.assertTrue(sp['ok'])
+                self.assertAlmostEqual(sp['data']['speed'], 2.0, places=4)
+                self.assertFalse(sp['data']['is_playing'])
+
+                # Start continuous playback
+                pl = self._run_http_in_background(
+                    lambda: _http_json(f'{url}/play', 'POST', {})
+                )
+                self.assertTrue(pl['ok'])
+                self.assertTrue(pl['data']['is_playing'])
+                self.assertTrue(window.playback_engine.is_playing)
+
+                # Pause playback
+                ps = self._run_http_in_background(
+                    lambda: _http_json(f'{url}/pause', 'POST', {'wait': True})
+                )
+                self.assertTrue(ps['ok'])
+                self.assertFalse(ps['data']['is_playing'])
+                self.assertFalse(window.playback_engine.is_playing)
+
+                # Toggle play -> playing, toggle again -> paused
+                tg1 = self._run_http_in_background(
+                    lambda: _http_json(f'{url}/toggle-play', 'POST', {})
+                )
+                self.assertTrue(tg1['data']['is_playing'])
+                tg2 = self._run_http_in_background(
+                    lambda: _http_json(f'{url}/toggle-play', 'POST', {})
+                )
+                self.assertFalse(tg2['data']['is_playing'])
+
+                # Play with --until-rel-s + --wait via CLI auto-pauses cleanly at target
+                def _run_cli(argv):
+                    buf = io.StringIO()
+                    with mock.patch('sys.stdout', buf):
+                        rc = agent_cli.main(['--url', url, *argv])
+                    return rc, json.loads(buf.getvalue())
+
+                rc, out = self._run_http_in_background(
+                    lambda: _run_cli(['play', '--rel-s', '0.0', '--until-rel-s', '0.25', '--speed', '4.0', '--wait'])
+                )
+                self.assertEqual(rc, 0)
+                self.assertTrue(out['ok'])
+                self.assertFalse(out['data']['is_playing'])
+                self.assertAlmostEqual(out['data']['elapsed_s'], 0.25, places=3)
+
+                # Regression: `play` with start frame_idx and NO until_* plays continuously (does not pause immediately)
+                pl_frame = self._run_http_in_background(
+                    lambda: _http_json(f'{url}/play', 'POST', {'frame_idx': 1, 'cam_id': '40478064', 'speed': 1.0})
+                )
+                self.assertTrue(pl_frame['ok'])
+                self.assertTrue(pl_frame['data']['is_playing'])
+                self.assertIsNone(pl_frame['data']['stop_target_toa_s'])
+                self._run_http_in_background(lambda: _http_json(f'{url}/pause', 'POST', {}))
+
+                # Dedicated /play-to by camera frame_idx with wait=True
+                pt = self._run_http_in_background(
+                    lambda: _http_json(
+                        f'{url}/play-to',
+                        'POST',
+                        {
+                            'start_frame_idx': 0,
+                            'start_cam_id': '40478064',
+                            'frame_idx': 3,
+                            'cam_id': '40478064',
+                            'speed': 4.0,
+                            'wait': True,
+                        },
+                    )
+                )
+                self.assertTrue(pt['ok'])
+                self.assertTrue(pt['data']['reached'])
+                self.assertEqual(pt['data']['wait_status'], 'reached')
+                self.assertFalse(pt['data']['is_playing'])
+                self.assertAlmostEqual(pt['data']['elapsed_s'], 0.3, places=3)
+
+                # Backward /play-to automatically seeks backward to target
+                pt_back = self._run_http_in_background(
+                    lambda: _http_json(
+                        f'{url}/play-to',
+                        'POST',
+                        {'rel_s': 0.1, 'wait': True},
+                    )
+                )
+                self.assertTrue(pt_back['ok'])
+                self.assertFalse(pt_back['data']['is_playing'])
+                self.assertAlmostEqual(pt_back['data']['elapsed_s'], 0.1, places=3)
+
+                # Direct internal PysiovizMainWindow.play_to without HTTP
+                target_toa = window.play_to(frame_idx=4, cam_id='40478064', speed=4.0)
+                self.assertAlmostEqual(target_toa, 1000.4, places=4)
+                reached, status, final_toa = window.wait_for_play_target(timeout_s=5.0)
+                self.assertTrue(reached)
+                self.assertEqual(status, 'reached')
+                self.assertAlmostEqual(final_toa, 1000.4, places=4)
+            finally:
+                server.stop()
+                window.close()
+
+    def test_mode_reporting_and_cli_mode_enforcement(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            window, _ctrl, server, url, disc_path = self._create_window_with_bridge(tmp)
+            try:
+                disc_data = json.loads(disc_path.read_text(encoding='utf-8'))
+                self.assertEqual(disc_data['mode'], 'live')
+                self.assertEqual(disc_data['pid'], os.getpid())
+
+                def _run_cli(argv):
+                    buf_out = io.StringIO()
+                    buf_err = io.StringIO()
+                    with mock.patch('sys.stdout', buf_out), mock.patch('sys.stderr', buf_err):
+                        rc = agent_cli.main(['--url', url, *argv])
+                    return rc, json.loads(buf_out.getvalue())
+
+                # Live mode matches --mode live
+                rc, out = self._run_http_in_background(lambda: _run_cli(['--mode', 'live', 'status']))
+                self.assertEqual(rc, 0)
+                self.assertEqual(out['data']['mode'], 'live')
+
+                # Live mode fails fast on --mode headless
+                with self.assertRaises(SystemExit) as ctx:
+                    self._run_http_in_background(lambda: _run_cli(['--mode', 'headless', 'status']))
+                self.assertEqual(ctx.exception.code, 2)
+
+                # Flip to headless and verify reverse
+                window._is_headless = True
+                rc, out = self._run_http_in_background(lambda: _run_cli(['--mode', 'headless', 'status']))
+                self.assertEqual(rc, 0)
+                self.assertEqual(out['data']['mode'], 'headless')
+
+                with self.assertRaises(SystemExit) as ctx:
+                    self._run_http_in_background(lambda: _run_cli(['--mode', 'live', 'status']))
+                self.assertEqual(ctx.exception.code, 2)
+            finally:
+                server.stop()
+                window.close()
+
     def test_main_cli_parser_headless_and_agent_port(self):
         parser = main_module._build_parser()
         args = parser.parse_args(

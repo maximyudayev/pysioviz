@@ -21,6 +21,11 @@ def default_discovery_path() -> Path:
 # Explicit route table: (METHOD, PATH) -> AgentController action name
 ROUTES: Dict[Tuple[str, str], str] = {
     ('GET', '/status'): 'status',
+    ('POST', '/play'): 'play',
+    ('POST', '/play-to'): 'play_to',
+    ('POST', '/pause'): 'pause',
+    ('POST', '/toggle-play'): 'toggle_play',
+    ('POST', '/speed'): 'speed',
     ('POST', '/seek'): 'seek',
     ('POST', '/step'): 'step',
     ('POST', '/overlays'): 'overlays',
@@ -163,11 +168,13 @@ class AgentBridgeServer:
         if self._write_discovery:
             try:
                 self.discovery_path.parent.mkdir(parents=True, exist_ok=True)
+                is_headless = bool(getattr(self.controller.window, '_is_headless', False))
                 info = {
                     'url': self.url,
                     'host': self.host,
                     'port': self.port,
                     'pid': os.getpid(),
+                    'mode': 'headless' if is_headless else 'live',
                     'session_path': getattr(self.controller.window, 'session_path', None),
                 }
                 self.discovery_path.write_text(json.dumps(info, indent=2), encoding='utf-8')

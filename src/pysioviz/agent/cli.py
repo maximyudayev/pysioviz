@@ -89,11 +89,57 @@ def _build_parser() -> argparse.ArgumentParser:
         default=30.0,
         help='HTTP request timeout in seconds (default: 30.0)',
     )
+    parser.add_argument(
+        '--mode',
+        type=str,
+        choices=('live', 'headless'),
+        default=None,
+        help='Require the connected PysioViz server to be running in "live" or "headless" mode (fail fast on mismatch)',
+    )
 
     sub = parser.add_subparsers(dest='command', required=True)
 
     # status
     sub.add_parser('status', help='Show session range, current timestamp, cameras, overlays, and counts')
+
+    # play
+    p_play = sub.add_parser('play', help='Start or resume continuous real-time playback (optionally until a stop target)')
+    p_play.add_argument('--speed', type=float, default=None, help='Playback speed factor (e.g. 0.5, 1.0, 2.0)')
+    p_play.add_argument('--toa-s', type=float, default=None, help='Optional start seek absolute toa_s before playing')
+    p_play.add_argument('--rel-s', type=float, default=None, help='Optional start seek relative rel_s before playing')
+    p_play.add_argument('--frame', type=int, default=None, dest='frame_idx', help='Optional start frame index on --cam')
+    p_play.add_argument('--cam', type=str, default=None, dest='cam_id', help='Camera ID for --frame')
+    p_play.add_argument('--until-toa-s', type=float, default=None, help='Auto-pause once playhead reaches absolute toa_s')
+    p_play.add_argument('--until-rel-s', type=float, default=None, help='Auto-pause once playhead reaches relative rel_s')
+    p_play.add_argument('--until-frame', type=int, default=None, dest='until_frame_idx', help='Auto-pause once playhead reaches camera frame index')
+    p_play.add_argument('--until-cam', type=str, default=None, dest='until_cam_id', help='Camera ID for --until-frame')
+    p_play.add_argument('--duration-s', type=float, default=None, help='Auto-pause after advancing N timeline seconds')
+    p_play.add_argument('--wait', action='store_true', help='Block until auto-pause completes (requires --until-* or --duration-s)')
+
+    # play-to
+    p_play_to = sub.add_parser('play-to', help='Play smoothly to a target timestamp or camera frame and stop automatically')
+    p_play_to.add_argument('--toa-s', type=float, default=None, help='Target absolute UNIX toa_s')
+    p_play_to.add_argument('--rel-s', type=float, default=None, help='Target relative seconds from session start')
+    p_play_to.add_argument('--frame', type=int, default=None, dest='frame_idx', help='Target camera frame index')
+    p_play_to.add_argument('--cam', type=str, default=None, dest='cam_id', help='Camera ID for --frame')
+    p_play_to.add_argument('--duration-s', type=float, default=None, help='Play forward N timeline seconds and stop')
+    p_play_to.add_argument('--speed', type=float, default=None, help='Optional playback speed factor (e.g. 0.5, 1.0, 2.0)')
+    p_play_to.add_argument('--start-toa-s', type=float, default=None, help='Optional start seek absolute toa_s before playing')
+    p_play_to.add_argument('--start-rel-s', type=float, default=None, help='Optional start seek relative rel_s before playing')
+    p_play_to.add_argument('--start-frame', type=int, default=None, dest='start_frame_idx', help='Optional start frame index')
+    p_play_to.add_argument('--start-cam', type=str, default=None, dest='start_cam_id', help='Camera ID for --start-frame')
+    p_play_to.add_argument('--wait', action='store_true', help='Block until playback reaches or cancels the target (default: non-blocking)')
+
+    # pause
+    p_pause = sub.add_parser('pause', help='Pause continuous real-time playback')
+    p_pause.add_argument('--wait', action='store_true', help='Wait for frames and masks to settle at the paused timestamp')
+
+    # toggle-play
+    sub.add_parser('toggle-play', help='Toggle continuous real-time playback between playing and paused')
+
+    # speed
+    p_speed = sub.add_parser('speed', help='Set playback speed multiplier without changing play/pause state')
+    p_speed.add_argument('speed', type=float, help='Playback speed factor (e.g. 0.25, 0.5, 1.0, 2.0)')
 
     # seek
     p_seek = sub.add_parser('seek', help='Seek playhead by absolute toa_s, relative rel_s, or camera frame_idx')
@@ -224,8 +270,84 @@ def main(argv: Optional[List[str]] = None) -> int:
     base_url = _resolve_url(args.url)
     timeout = float(args.timeout)
 
+    if args.mode is not None:
+        status_check = _request_json(base_url, 'GET', '/status', timeout_s=timeout)
+        actual_mode = (status_check.get('data') or {}).get('mode')
+        if actual_mode != args.mode:
+            print(
+                json.dumps(
+                    {
+                        'ok': False,
+                        'error': (
+                            f'Mode mismatch: required {args.mode!r}, but server at {base_url} '
+                            f'is running in {actual_mode!r} mode.'
+                        ),
+                    },
+                    indent=2,
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if args.command == 'status':
+            print(json.dumps(status_check, indent=2))
+            return 0
+
     if args.command == 'status':
         res = _request_json(base_url, 'GET', '/status', timeout_s=timeout)
+    elif args.command == 'play':
+        res = _request_json(
+            base_url,
+            'POST',
+            '/play',
+            {
+                'speed': args.speed,
+                'toa_s': args.toa_s,
+                'rel_s': args.rel_s,
+                'frame_idx': args.frame_idx,
+                'cam_id': args.cam_id,
+                'until_toa_s': args.until_toa_s,
+                'until_rel_s': args.until_rel_s,
+                'until_frame_idx': args.until_frame_idx,
+                'until_cam_id': args.until_cam_id,
+                'duration_s': args.duration_s,
+                'wait': args.wait,
+                'timeout_s': max(1.0, timeout - 1.0),
+            },
+            timeout_s=timeout,
+        )
+    elif args.command == 'play-to':
+        res = _request_json(
+            base_url,
+            'POST',
+            '/play-to',
+            {
+                'toa_s': args.toa_s,
+                'rel_s': args.rel_s,
+                'frame_idx': args.frame_idx,
+                'cam_id': args.cam_id,
+                'duration_s': args.duration_s,
+                'speed': args.speed,
+                'start_toa_s': args.start_toa_s,
+                'start_rel_s': args.start_rel_s,
+                'start_frame_idx': args.start_frame_idx,
+                'start_cam_id': args.start_cam_id,
+                'wait': args.wait,
+                'timeout_s': max(1.0, timeout - 1.0),
+            },
+            timeout_s=timeout,
+        )
+    elif args.command == 'pause':
+        res = _request_json(
+            base_url,
+            'POST',
+            '/pause',
+            {'wait': args.wait},
+            timeout_s=timeout,
+        )
+    elif args.command == 'toggle-play':
+        res = _request_json(base_url, 'POST', '/toggle-play', {}, timeout_s=timeout)
+    elif args.command == 'speed':
+        res = _request_json(base_url, 'POST', '/speed', {'speed': args.speed}, timeout_s=timeout)
     elif args.command == 'seek':
         res = _request_json(
             base_url,
